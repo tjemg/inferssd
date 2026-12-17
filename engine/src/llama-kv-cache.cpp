@@ -1714,9 +1714,39 @@ void llama_kv_cache::release_working_set(const kv_layer & layer) {
     working_sets.erase(it);
 }
 
+// The indexer can grow before attention. Reclaim mirrors across their shared
+// budget before either planner decides which full layers can stay resident.
+void llama_kv_cache::reclaim_working_sets() {
+    if (!spill_budget || !spill_budget->total_spilled_layers) {
+        return;
+    }
+    std::vector<llama_kv_cache *> owners;
+    {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        for (auto * cache : g_spill_registry.at(spill_budget.get())) {
+            if (!cache->working_sets.empty()) {
+                owners.push_back(cache);
+            }
+        }
+    }
+    if (owners.empty()) {
+        return;
+    }
+    // Drain graphs holding the output tensors and pack userdata. The sync
+    // callback may itself access the spill registry.
+    spill_budget->synchronize(0);
+    for (auto * cache : owners) {
+        for (const auto & layer : cache->layers) {
+            cache->release_working_set(layer);
+        }
+        ++cache->generation;
+    }
+}
+
 ggml_tensor * llama_kv_cache::build_hot_rows(ggml_context * ctx, ggml_backend_sched_t sched, int32_t il,
         ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & sel) {
-    if (kv_shared || !spill_budget || can_dynamic_q8() || n_stream != 1 || n_seq_max != 1 || hparams.no_alloc ||
+    if (kv_shared || !spill_budget || !spill_budget->synchronize || can_dynamic_q8() ||
+            n_stream != 1 || n_seq_max != 1 || hparams.no_alloc ||
             !sel || !ggml_is_vector(sel) || sel->type != GGML_TYPE_I32 || !ggml_is_contiguous(sel) ||
             k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || !ggml_are_same_shape(k, v) ||
             k->ne[3] != 1 || k->nb[2] % 16 != 0 || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
@@ -4091,6 +4121,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     const uint32_t n_old = get_size();
     if (spill_budget) {
+        reclaim_working_sets();
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
         spill_budget->active_cells = std::max(spill_budget->active_cells, logical_n);
         plan_and_apply_spills(n_old, n, restoring);
@@ -4407,6 +4438,8 @@ void llama_kv_cache::trim_cells(uint32_t n) {
         return;
     }
 
+    // Even a same-size fit can promote layers after a change in headroom.
+    reclaim_working_sets();
     for (const auto & cells : v_cells) {
         n = std::max(n, cells.used_max_p1());
     }

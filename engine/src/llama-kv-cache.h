@@ -728,6 +728,7 @@ private:
     std::vector<kv_layer> layers;
     std::unordered_map<int32_t, std::unique_ptr<llama_kv_working_set>> working_sets;
     void release_working_set(const kv_layer & layer);
+    void reclaim_working_sets();
     void invalidate_working_sets();
 
     // model layer id -> KV cache layer id
