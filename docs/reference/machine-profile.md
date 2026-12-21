@@ -117,7 +117,7 @@ memory, the available memory) to choose:
   model (`mtp-*.gguf` beside the model's files, in the directory above them, or in an
   `MTP` directory of either; loaded, it replaces an embedded block), and each paired
   DSpark, DFlash2 or DFlash drafter naming the model (beside the model's files, in the
-  directory above them, or in a `draft`, `DSpark` or `DFlash2` directory of either). The
+  directory above them, or in a `draft`, `DSpark`, `DFlash2` or `MTP` directory of either). The
   server measures the launch's decode steps with each candidate once
   (`--ssd-decode-probe`, about as long as loading the model): the dense time of steps of
   one row and more, and of a draft. Drafts save only the dense work the rows of a step

@@ -91,6 +91,10 @@ def paired_draft_model(name: str) -> str:
 def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
     """Companion DSpark / DFlash2 / DFlash GGUF paths published beside MODEL.
 
+    A companion lies beside the model's files or in the directory above them, or in a draft,
+    DSpark, DFlash2 or MTP directory of either (a repository can keep its drafters with its MTP
+    heads), and names the model.
+
     Returns every matching companion in deterministic path order so the launch strategy chooses
     among all eligible candidates (including MTP) by measured cost rather than filename priority.
     """
@@ -104,10 +108,12 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
             os_path.join(here, "draft"),
             os_path.join(here, "DSpark"),
             os_path.join(here, "DFlash2"),
+            os_path.join(here, "MTP"),
             above,
             os_path.join(above, "draft"),
             os_path.join(above, "DSpark"),
             os_path.join(above, "DFlash2"),
+            os_path.join(above, "MTP"),
         )
     )
     for directory in search_dirs:
