@@ -816,9 +816,30 @@ struct vk_tier {
         return static_cast<vk_tier *>(userdata)->reclaim_one(requested, freed);
     }
 
+    static size_t oom_reclaim_headroom_thunk(void * userdata) {
+        return static_cast<vk_tier *>(userdata)->oom_reclaimer_headroom();
+    }
+
+    // Headroom kept free on discrete Vulkan DEVICE_LOCAL heaps across prefill reservations and
+    // layer boundaries (matching CUDA's phase_complete headroom policy): preserves at least
+    // max(watermark_low_mib, elastic_safety_mib) = vram.reserve_mib + driver_margin_mib so WDDM
+    // and RADV/TTM do not page compute or driver scratch buffers into shared host memory.
+    size_t prefill_headroom_bytes() const {
+        if (!watermark) { return 0; }
+        return std::max(watermark_low_mib, elastic_safety_mib) << 20;
+    }
+
+    size_t oom_reclaimer_headroom() {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        if (!elastic_active || poisoned || !reclaimer_armed || blocks.size() <= 1 || busy()) {
+            return 0;
+        }
+        return prefill_headroom_bytes();
+    }
+
     void register_oom_reclaimer() {
         if (!elastic_active || reclaimer_registered) { return; }
-        if (!vk_oom_reclaimer_register(device, oom_reclaim_thunk, this)) {
+        if (!vk_oom_reclaimer_register(device, oom_reclaim_thunk, this, oom_reclaim_headroom_thunk)) {
             throw std::runtime_error("Vulkan OOM reclaimer registry is unavailable or busy");
         }
         reclaimer_registered = true;
@@ -1105,7 +1126,7 @@ struct vk_tier {
             size_t free_bytes = 0, total = 0;
             mem_info(&free_bytes, &total);
             if (total > 0) {
-                const size_t reserve = watermark ? (watermark_low_mib << 20) : 0;
+                const size_t reserve = prefill_headroom_bytes();
                 constexpr size_t vk_page_bytes = size_t(2) << 20;
                 const size_t shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
                     requested, free_bytes, reserve, vk_page_bytes);
@@ -1414,12 +1435,19 @@ struct vk_tier {
         if (!quiescent()) { return; }
         size_t free_bytes = 0, total = 0;
         mem_info(&free_bytes, &total);
-        const size_t low = watermark_low_mib << 20;
+        const size_t low = prefill_headroom_bytes();
         const size_t floor = need > SIZE_MAX - low ? SIZE_MAX : need + low;
         while (free_bytes < floor && blocks.size() > 1) {
-            const size_t n = blocks_for_shortfall(floor - free_bytes, blocks.size() - 1);
+            const size_t prev_free = free_bytes;
+            const size_t shortfall = floor - free_bytes;
+            const size_t n = blocks_for_shortfall(shortfall, blocks.size() - 1);
+            const uint64_t cap_before = capacity_bytes;
             if (!free_last_blocks(n, reason, false)) { break; }
             mem_info(&free_bytes, &total);
+            if (free_bytes <= prev_free && capacity_bytes < cap_before &&
+                    (cap_before - capacity_bytes) >= shortfall) {
+                break;
+            }
         }
     }
 
@@ -3510,6 +3538,25 @@ struct vk_tier {
         } else {
             size_t free_bytes = 0, total = 0;
             mem_info(&free_bytes, &total);
+            // Demand-driven reclaims during prefill graph reservation or per-layer Vulkan
+            // scratch/pipeline growth can drop free VRAM below driver_margin_mib, causing
+            // WDDM/RADV to page compute buffers into host memory. Restore prefill headroom
+            // before prefill compute runs (matching CUDA's phase_complete headroom policy).
+            if (!decode && watermark && quiescent()) {
+                const size_t headroom = prefill_headroom_bytes();
+                while (free_bytes < headroom && blocks.size() > 1) {
+                    const size_t prev_free = free_bytes;
+                    const size_t shortfall = headroom - free_bytes;
+                    const size_t n = blocks_for_shortfall(shortfall, blocks.size() - 1);
+                    const uint64_t cap_before = capacity_bytes;
+                    if (!free_last_blocks(n, "prefill_headroom", false)) { break; }
+                    mem_info(&free_bytes, &total);
+                    if (free_bytes <= prev_free && capacity_bytes < cap_before &&
+                            (cap_before - capacity_bytes) >= shortfall) {
+                        break;
+                    }
+                }
+            }
             GGML_LOG_INFO("[ssd_vram_elastic] event=prefill_disarmed generation=%llu policy=%s "
                 "free_before=%zu free_after=%zu slots_before=%zu slots_after=%zu "
                 "actual_reactive_blocks=%llu base_blocks_reclaimed=%llu allocation_retries=%llu blocks=%zu\n",

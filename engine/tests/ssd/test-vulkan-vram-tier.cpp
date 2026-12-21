@@ -1430,6 +1430,68 @@ int main() {
                 std::printf("  PASS proactive_budget_reclaim (probe=%.0f MiB, free_before=%.0f MiB, slots %d -> %d -> %d)\n",
                     probe_bytes / 1048576.0, free_after_grow / 1048576.0, slots_before, slots_after, slots_regrown);
             }
+
+            // 11d: Sub-free allocation violating prefill headroom (Issue #804):
+            // Runs even when buft_max (suballocation_block_size, e.g. 1 GiB on Windows AMD)
+            // is smaller than probe_bytes above. An allocation smaller than live free VRAM
+            // that would drain free VRAM below max(low_mib, margin_mib) = 512 MiB must
+            // proactively reclaim elastic blocks while armed and preserve headroom on disarm.
+            size_t free_before_sub = 0, total_before_sub = 0;
+            ggml_backend_dev_memory(device, &free_before_sub, &total_before_sub);
+            int slots_before_sub = 0;
+            if (provider->elastic->preload_slots(rtier, &slots_before_sub, err, sizeof(err))) {
+                provider->api->destroy(rtier);
+                fail(err);
+            }
+            if (slots_before_sub > 32 && free_before_sub > (192ull << 20)) {
+                const size_t raw_sub = ((free_before_sub - (64ull << 20)) / (1ull << 20)) * (1ull << 20);
+                const size_t sub_bytes = std::min(buft_max, raw_sub);
+                if (sub_bytes > 0 && free_before_sub - sub_bytes < (512ull << 20)) {
+                    if (provider->api->begin(rtier, 2, 0, 0, err, sizeof(err))) {
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    ggml_backend_buffer_t sub_buf = ggml_backend_buft_alloc_buffer(dev_buft, sub_bytes);
+                    if (!sub_buf) {
+                        provider->api->destroy(rtier);
+                        fail("armed Vulkan sub-free headroom alloc unexpectedly failed");
+                    }
+                    int slots_after_sub = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_sub, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    size_t free_after_sub = 0, total_after_sub = 0;
+                    ggml_backend_dev_memory(device, &free_after_sub, &total_after_sub);
+                    if (!(slots_after_sub < slots_before_sub)) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail("armed Vulkan sub-free alloc drained headroom without reclaiming elastic slots");
+                    }
+                    if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    size_t free_after_disarm = 0, total_after_disarm = 0;
+                    ggml_backend_dev_memory(device, &free_after_disarm, &total_after_disarm);
+                    if (free_after_disarm < (256ull << 20)) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail("Vulkan prefill_headroom left free VRAM below 256 MiB after phase_complete(false)");
+                    }
+                    ggml_backend_buffer_free(sub_buf);
+                    if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    std::printf("  PASS proactive_headroom_reclaim (sub=%.0f MiB, free %.0f -> %.0f -> %.0f MiB, slots %d -> %d)\n",
+                        sub_bytes / 1048576.0, free_before_sub / 1048576.0,
+                        free_after_sub / 1048576.0, free_after_disarm / 1048576.0,
+                        slots_before_sub, slots_after_sub);
+                }
+            }
             provider->api->destroy(rtier);
         }
     }

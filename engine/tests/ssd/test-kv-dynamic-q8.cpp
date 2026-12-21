@@ -4837,6 +4837,24 @@ bool test_vulkan_admission_and_vmm_rounding(
         const size_t over_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(over_req, 0, 256 * MiB);
         ok = require(over_req == 48 * MiB && over_shortfall == 304 * MiB,
                      "10k-reclaim: over-budget heap includes overage in reclaim request") && ok;
+
+        // 2b. Headroom-aware proactive reclaim (Issue #804): allocation fits raw free VRAM
+        //     (strict_deficit == 0) but would leave free VRAM below prefill headroom (384 MiB
+        //     driver margin + vram.reserve_mib). vk_heap_reclaim_deficit triggers proactive
+        //     reclaim while vk_heap_budget_deficit stays 0 so hard admission never falsely
+        //     rejects when no elastic tier can free more blocks.
+        const size_t strict_fit  = ssd::gpu::vk_heap_budget_deficit(16384 * MiB, 14984 * MiB, 1128 * MiB);
+        const size_t reclaim_fit = ssd::gpu::vk_heap_reclaim_deficit(16384 * MiB, 14984 * MiB, 1128 * MiB, 1408 * MiB);
+        const size_t req_fit     = ssd::gpu::vk_reclaim_request_bytes(16384 * MiB, 14984 * MiB, 1128 * MiB);
+        const size_t sf_fit      = ssd::gpu::vk_reclaim_shortfall_bytes(req_fit, 1400 * MiB, 1408 * MiB);
+        const size_t reclaim_ok  = ssd::gpu::vk_heap_reclaim_deficit(16384 * MiB, 13800 * MiB, 1128 * MiB, 1408 * MiB);
+        const size_t reclaim_ov  = ssd::gpu::vk_heap_reclaim_deficit(1024 * MiB, 1056 * MiB, 16 * MiB, 384 * MiB);
+        const size_t reclaim_sat = ssd::gpu::vk_heap_reclaim_deficit(1024 * MiB, 0, SIZE_MAX - 16, 64);
+        ok = require(strict_fit == 0 && reclaim_fit == 1136 * MiB &&
+                     req_fit == 1128 * MiB && sf_fit == 1136 * MiB &&
+                     reclaim_ok == 0 && reclaim_ov == 432 * MiB &&
+                     reclaim_sat == SIZE_MAX - 1024 * MiB,
+                     "10k-reclaim: vk_heap_reclaim_deficit protects headroom without tightening strict deficit") && ok;
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):

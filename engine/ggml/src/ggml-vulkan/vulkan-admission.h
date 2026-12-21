@@ -30,6 +30,22 @@ namespace ssd { namespace gpu {
     return static_cast<size_t>(std::min<uint64_t>(total, SIZE_MAX));
 }
 
+// Proactive reclaim deficit on a Vulkan DEVICE_LOCAL heap when an active elastic tier
+// requests `headroom_bytes` left free after admitting `need_bytes`.
+// Hard admission (`strict_budget`) still checks `vk_heap_budget_deficit(..., need_bytes)`
+// without headroom so allocations that fit within `heap_budget` are never rejected once
+// elastic blocks can no longer be reclaimed.
+[[nodiscard]] inline size_t vk_heap_reclaim_deficit(
+        uint64_t heap_budget,
+        uint64_t heap_usage,
+        size_t   need_bytes,
+        size_t   headroom_bytes) noexcept {
+    const size_t target = need_bytes > SIZE_MAX - headroom_bytes
+        ? SIZE_MAX
+        : need_bytes + headroom_bytes;
+    return vk_heap_budget_deficit(heap_budget, heap_usage, target);
+}
+
 // Request size passed to the Vulkan OOM reclaimer callback.
 // The callback deducts live free bytes (clamped at 0) and adds its low watermark:
 // - when usage <= budget, pass need_bytes directly so live free space is not subtracted twice;

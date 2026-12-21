@@ -13,8 +13,12 @@ namespace ssd { namespace gpu {
 //     0: nothing could be freed
 //   < 0: reclaimer error / poisoned
 using vk_oom_reclaimer_fn = int (*)(void * userdata, size_t requested_bytes, size_t * freed_bytes);
+// Optional headroom query (bytes of DEVICE_LOCAL budget an armed elastic tier wants kept free
+// after non-tier allocations, e.g. vram.reserve_mib + driver_margin_mib). Returns 0 when disarmed.
+using vk_oom_headroom_fn  = size_t (*)(void * userdata);
 
-bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata);
+bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata,
+                               vk_oom_headroom_fn headroom = nullptr);
 bool vk_oom_reclaimer_unregister(int device, vk_oom_reclaimer_fn callback, void * userdata);
 // Suppresses invoking the OOM reclaimer on the calling thread while the tier itself allocates blocks.
 struct vk_oom_reclaimer_suppress {

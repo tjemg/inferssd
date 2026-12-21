@@ -262,6 +262,7 @@ static constexpr size_t GGML_VK_MAX_OOM_DEVICES = 32;
 struct ggml_vk_oom_reclaimer_entry {
     std::mutex mutex;
     ssd::gpu::vk_oom_reclaimer_fn callback = nullptr;
+    ssd::gpu::vk_oom_headroom_fn  headroom = nullptr;
     void * userdata = nullptr;
 };
 static std::array<ggml_vk_oom_reclaimer_entry, GGML_VK_MAX_OOM_DEVICES> g_vk_oom_reclaimers;
@@ -269,7 +270,8 @@ static thread_local bool g_vk_oom_reclaimer_active = false;
 static thread_local bool g_vk_oom_reclaimer_suppressed = false;
 
 namespace ssd { namespace gpu {
-bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata) {
+bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata,
+                               vk_oom_headroom_fn headroom) {
     if (device < 0 || size_t(device) >= GGML_VK_MAX_OOM_DEVICES || !callback) {
         return false;
     }
@@ -279,6 +281,7 @@ bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * 
         return false;
     }
     entry.callback = callback;
+    entry.headroom = headroom;
     entry.userdata = userdata;
     return true;
 }
@@ -293,6 +296,7 @@ bool vk_oom_reclaimer_unregister(int device, vk_oom_reclaimer_fn callback, void 
         return false;
     }
     entry.callback = nullptr;
+    entry.headroom = nullptr;
     entry.userdata = nullptr;
     return true;
 }
@@ -334,6 +338,28 @@ static int ggml_vk_oom_reclaimer_invoke(size_t device, size_t requested_bytes, s
         *freed_bytes = freed;
     }
     return rc;
+}
+
+static size_t ggml_vk_oom_reclaimer_headroom(size_t device) {
+    if (g_vk_oom_reclaimer_active || g_vk_oom_reclaimer_suppressed || device >= GGML_VK_MAX_OOM_DEVICES) {
+        return 0;
+    }
+    ssd::gpu::vk_oom_headroom_fn cb = nullptr;
+    void * userdata = nullptr;
+    {
+        auto & entry = g_vk_oom_reclaimers[device];
+        std::lock_guard<std::mutex> lock(entry.mutex);
+        cb = entry.headroom;
+        userdata = entry.userdata;
+    }
+    if (!cb) {
+        return 0;
+    }
+    struct active_guard {
+        active_guard() { g_vk_oom_reclaimer_active = true; }
+        ~active_guard() { g_vk_oom_reclaimer_active = false; }
+    } guard;
+    return cb(userdata);
 }
 
 struct vk_queue {
@@ -3171,14 +3197,24 @@ static bool ggml_vk_admit_device_local_alloc(
     if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
         return true;
     }
-    size_t deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
-    if (deficit == 0) {
+    if (device_lock) {
+        device_lock->unlock();
+    }
+    const size_t headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
+    if (device_lock) {
+        device_lock->lock();
+    }
+    size_t strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
+    size_t reclaim_deficit = ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes);
+    if (reclaim_deficit == 0) {
         return true;
     }
 
-    const size_t initial_deficit = deficit;
+    const size_t initial_strict_deficit  = strict_deficit;
+    const size_t initial_reclaim_deficit = reclaim_deficit;
     size_t total_freed = 0;
-    while (deficit > 0) {
+    bool budget_lagged = false;
+    while (reclaim_deficit > 0) {
         const uint64_t prev_budget = budget_bytes;
         const uint64_t prev_usage  = usage_bytes;
         size_t freed = 0;
@@ -3194,30 +3230,37 @@ static bool ggml_vk_admit_device_local_alloc(
             break;
         }
         total_freed += freed;
-        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB)\n",
-                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, deficit / 1048576.0);
+        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB, headroom %.2f MiB)\n",
+                      device->idx, freed / 1048576.0, need_bytes / 1048576.0,
+                      reclaim_deficit / 1048576.0, headroom_bytes / 1048576.0);
         if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
             return true;
         }
-        deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
+        strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
+        reclaim_deficit = ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes);
         // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
         // if reported budget/usage are unchanged despite freeing bytes, stop once reclaimed
-        // bytes cover the full initial deficit (including any overage) and let vkAllocateMemory arbitrate.
-        if (usage_bytes == prev_usage && budget_bytes == prev_budget && total_freed >= initial_deficit) {
-            return true;
+        // bytes cover the full initial reclaim deficit (including headroom) and let vkAllocateMemory arbitrate.
+        if (usage_bytes == prev_usage && budget_bytes == prev_budget) {
+            budget_lagged = true;
+            if (total_freed >= initial_reclaim_deficit) {
+                return true;
+            }
+        } else {
+            budget_lagged = false;
         }
     }
 
-    if (deficit == 0) {
+    if (strict_deficit == 0 || (budget_lagged && total_freed >= initial_strict_deficit)) {
         return true;
     }
     if (strict_budget) {
         if (out_deficit_bytes) {
-            *out_deficit_bytes = deficit;
+            *out_deficit_bytes = strict_deficit;
         }
         GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation (usage %.2f / budget %.2f MiB, deficit %.2f MiB)\n",
                       device->idx, heap_idx, need_bytes / 1048576.0,
-                      usage_bytes / 1048576.0, budget_bytes / 1048576.0, deficit / 1048576.0);
+                      usage_bytes / 1048576.0, budget_bytes / 1048576.0, strict_deficit / 1048576.0);
         return false;
     }
     return true;
