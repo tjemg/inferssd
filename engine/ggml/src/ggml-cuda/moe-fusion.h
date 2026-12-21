@@ -13,6 +13,7 @@
 static constexpr int     GGML_CUDA_MOE_REDUCE_MAX_EXPERTS = 64;
 static constexpr int     GGML_CUDA_MOE_REDUCE_MAX_NODES   = 132;
 static constexpr int64_t GGML_CUDA_MMVQ_MAX_BATCH         = 8;
+static constexpr int64_t GGML_CUDA_MOE_REDUCE_MAX_BATCH   = 32;
 
 static inline bool ggml_cuda_mmvq_type_supported(enum ggml_type type) {
     switch (type) {
@@ -185,8 +186,8 @@ static inline bool ggml_cuda_match_mul_mat_id_reduce_impl(
     if (mmid_max_batch < 1) {
         return false;
     }
-    if (mmid_max_batch > (int) GGML_CUDA_MMVQ_MAX_BATCH) {
-        mmid_max_batch = (int) GGML_CUDA_MMVQ_MAX_BATCH;
+    if (mmid_max_batch > (int) GGML_CUDA_MOE_REDUCE_MAX_BATCH) {
+        mmid_max_batch = (int) GGML_CUDA_MOE_REDUCE_MAX_BATCH;
     }
 
     const int             n_nodes = gf->n_nodes;

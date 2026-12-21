@@ -9,6 +9,7 @@
 #include <vector>
 
 static constexpr size_t  GGML_CUDA_ACT_QUANT_REUSE_MAX_SLOTS      = 4;
+static constexpr int64_t GGML_CUDA_ACT_QUANT_MAX_BATCH            = 16;
 static constexpr size_t  GGML_CUDA_ACT_QUANT_REUSE_MAX_SLAB_BYTES = 512 * 1024; // 512 KiB hard cap
 static constexpr size_t  GGML_CUDA_ACT_QUANT_POOL_ALIGN           = 128;        // matches ggml_cuda_pool_alloc_size
 static constexpr int64_t GGML_CUDA_ACT_QUANT_ROW_PADDING          = 512;        // matches MATRIX_ROW_PADDING
@@ -96,13 +97,13 @@ static inline bool ggml_cuda_act_quant_make_keys(
     if (ne10 <= 0 || ne11 <= 0 || ne12 <= 0 || ne13 <= 0) {
         return false;
     }
-    if (ne11 > GGML_CUDA_MMVQ_MAX_BATCH ||
-        ne12 > GGML_CUDA_MMVQ_MAX_BATCH ||
-        ne13 > GGML_CUDA_MMVQ_MAX_BATCH) {
+    if (ne11 > GGML_CUDA_ACT_QUANT_MAX_BATCH ||
+        ne12 > GGML_CUDA_ACT_QUANT_MAX_BATCH ||
+        ne13 > GGML_CUDA_ACT_QUANT_MAX_BATCH) {
         return false;
     }
     const int64_t total_rows = ne11 * ne12 * ne13;
-    if (total_rows < 1 || total_rows > GGML_CUDA_MMVQ_MAX_BATCH) {
+    if (total_rows < 1 || total_rows > GGML_CUDA_ACT_QUANT_MAX_BATCH) {
         return false;
     }
 
@@ -282,12 +283,12 @@ static inline void ggml_cuda_act_quant_build_plan(
             continue;
         }
         if (node->op == GGML_OP_MUL_MAT) {
-            if (src1->ne[1] > GGML_CUDA_MMVQ_MAX_BATCH) {
+            if (src1->ne[1] > GGML_CUDA_ACT_QUANT_MAX_BATCH) {
                 continue;
             }
         } else {
             const int mmid_max = get_mmid_max_batch(src0->type);
-            if (node->ne[2] < 1 || node->ne[2] > GGML_CUDA_MMVQ_MAX_BATCH || node->ne[2] > mmid_max) {
+            if (node->ne[2] < 1 || node->ne[2] > GGML_CUDA_ACT_QUANT_MAX_BATCH || node->ne[2] > mmid_max) {
                 continue;
             }
         }

@@ -5844,7 +5844,13 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad_cur = std::max(n_pad, 256u);
+    // In unified multi-sequence KV caches (n_stream == 1), concurrent decode adds up to n_seq_max
+    // cells per step. Scale the minimum graph-stability padding proportionally (up to 1024) so
+    // concurrent batches amortize backend graph updates across ~100+ steps instead of ~25.
+    const uint32_t min_pad = (n_stream == 1 && n_seq_max > 2)
+        ? std::min<uint32_t>(1024u, 256u * ((n_seq_max + 1u) / 2u))
+        : 256u;
+    const uint32_t n_pad_cur = std::max(n_pad, min_pad);
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];

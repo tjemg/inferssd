@@ -1176,7 +1176,18 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, mctx_cur->get_r_keep(il), qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    const bool direct_gdn_inplace =
+        inp->keep < 0 && !keeps_planes() && n_seq_tokens == 1 &&
+        cparams.fused_gdn_ar && cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32 &&
+        llm_graph_input_rs::is_identity_copy(mctx_cur, uint32_t(n_seqs));
+    ggml_tensor * state = nullptr;
+    if (direct_gdn_inplace) {
+        inp->s_copy_identity = true;
+        state = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs,
+                ssm_states_all->nb[1], mctx_cur->get_head() * ssm_states_all->nb[1]);
+    } else {
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    }
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -1269,13 +1280,11 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     // gated normalization, as self.norm(core_attn_out, z) in the reference
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
 
-    ggml_tensor * final_output = ggml_reshape_3d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
     cb(cur, "linear_attn_out", il);
-
-    cur = ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens * n_seqs);
 
     return cur;
 }

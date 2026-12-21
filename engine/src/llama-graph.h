@@ -374,6 +374,9 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    bool s_copy_identity = false;
+
+    static bool is_identity_copy(const llama_memory_recurrent_context * m, uint32_t n_seqs);
     // where the ubatch keeps a requested state (llama_memory_recurrent_context::get_keep), -1 for none
     int64_t keep = -1;
 };

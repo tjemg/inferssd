@@ -453,6 +453,19 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+bool llm_graph_input_rs::is_identity_copy(const llama_memory_recurrent_context * m, uint32_t n_seqs) {
+    if (!m || m->get_rs_z() >= 0 || m->get_n_rs() != n_seqs) {
+        return false;
+    }
+    const uint32_t h = m->get_head();
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        if (m->s_copy(i) != int32_t(h + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -468,6 +481,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= keep == mctx->get_keep();
+    if (s_copy_identity) {
+        res &= is_identity_copy(mctx, params.ubatch.n_seqs);
+    }
 
     return res;
 }
@@ -1202,6 +1218,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    if (inp_rs->s_copy_identity) {
+        res &= llm_graph_input_rs::is_identity_copy(mctx->get_recr(), params.ubatch.n_seqs);
+    }
 
     return res;
 }
@@ -1260,6 +1279,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    if (inp_rs->s_copy_identity) {
+        res &= llm_graph_input_rs::is_identity_copy(mctx->get_recr(), params.ubatch.n_seqs);
+    }
 
     return res;
 }
@@ -1347,6 +1369,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    if (inp_rs->s_copy_identity) {
+        res &= llm_graph_input_rs::is_identity_copy(mctx->get_recr(), params.ubatch.n_seqs);
+    }
 
     return res;
 }
@@ -1470,6 +1495,9 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    if (inp_rs->s_copy_identity) {
+        res &= llm_graph_input_rs::is_identity_copy(mctx->get_recr(), params.ubatch.n_seqs);
+    }
 
     return res;
 }

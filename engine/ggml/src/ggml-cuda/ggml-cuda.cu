@@ -3322,9 +3322,24 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     bool use_mul_mat_f     = !ggml_is_quantized(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    const int dev_id_sel = ctx.device;
+    const int cc_sel     = ggml_cuda_info().devices[dev_id_sel].cc;
+    const int nsm_sel    = ggml_cuda_info().devices[dev_id_sel].nsm;
+    const bool ext_mmvq_type = src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
+                               src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K;
+    const int64_t mmq_tiles_est = ((src0->ne[1] + 127) / 128) * ((src1->ne[1] + 15) / 16) * src1->ne[2] * src1->ne[3];
+    // For batch 9..16 on NVIDIA Tensor Core GPUs, MMQ wins whenever output tiles are sufficient (>= 8 tiles,
+    // e.g. nrows >= 1024), while MMVQ wins for thin matrices (<= 4 MMQ tiles, e.g. nrows <= 512) where
+    // stream-k would split very few tiles across all SMs and pay heavy serial fixup overhead.
+    // Also route small-K Q8_0 projections (K <= 512, <= 4 MMQ K-iterations) to small_k MMVQ,
+    // avoiding MMQ pipeline/stream-k fixup and mmq-specific activation re-quantization overhead.
+    const bool use_ext_mmvq = GGML_CUDA_CC_IS_NVIDIA(cc_sel) && ext_mmvq_type &&
+        src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src1->ne[1] <= MMVQ_DENSE_MAX_BATCH_SIZE &&
+        ((mmq_tiles_est <= 4 && mmq_tiles_est < nsm_sel) ||
+         (src0->type == GGML_TYPE_Q8_0 && src0->ne[0] <= 512 && src0->ne[1] <= 2048));
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+        && (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || use_ext_mmvq);
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -3580,7 +3595,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+    const int mmvq_mmid_max = get_mmvq_mmid_max_batch_for_moe(src0->type, cc, ne02, ids->ne[0]);
     const bool mmid_f32_io = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     const bool mmvf_fast_candidate = mmid_f32_io && ne2 <= MMVQ_MAX_BATCH_SIZE &&
         !ggml_is_quantized(src0->type) && GGML_CUDA_CC_IS_AMD(cc);
@@ -3589,18 +3604,14 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (mmid_f32_io) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            if (ggml_is_quantized(src0->type)) {
-                if (ne2 <= mmvq_mmid_max) {
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
-                    return;
-                }
-            } else {
-                if (mmvf_fast_candidate) {
-                    ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                    return;
-                }
+        if (ggml_is_quantized(src0->type)) {
+            if (ne2 <= mmvq_mmid_max) {
+                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+                return;
             }
+        } else if (mmvf_fast_candidate) {
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+            return;
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
@@ -3743,14 +3754,12 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            if (ggml_is_quantized(src0->type)) {
-                if (ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                    return ggml_cuda_mul_mat_vec_q_pool_size(src1);
-                }
-            } else if (GGML_CUDA_CC_IS_AMD(cc)) {
-                return 0;
+        if (ggml_is_quantized(src0->type)) {
+            if (ne2 <= get_mmvq_mmid_max_batch_for_moe(src0->type, cc, ne02, ids->ne[0])) {
+                return ggml_cuda_mul_mat_vec_q_pool_size(src1);
             }
+        } else if (ne2 <= MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_AMD(cc)) {
+            return 0;
         }
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids);
@@ -4499,10 +4508,16 @@ static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int de
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
-            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const bool mmid_f32_io = src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32;
+            const int mmvq_mmid_max = get_mmvq_mmid_max_batch_for_moe(src0->type, cc, src0->ne[2], node->src[2] ? node->src[2]->ne[0] : 0);
+            const bool graph_safe_mmvq = mmid_f32_io && ggml_is_quantized(src0->type) && node->ne[2] <= mmvq_mmid_max;
+            const bool graph_safe_mmq  = mmid_f32_io && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+            const bool graph_safe_mmf  = mmid_f32_io && ggml_cuda_should_use_mmf(
+                src0->type, cc, ggml_cuda_info().devices[device].warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true);
+            if (!graph_safe_mmvq && !graph_safe_mmq && !graph_safe_mmf) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
-                // TODO: figure out a way to enable for larger batch sizes, without hurting performance
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
@@ -4639,7 +4654,7 @@ static bool ggml_cuda_match_mul_mat_id_reduce(
         src0->view_src != nullptr) {
         return false;
     }
-    const int mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+    const int mmid_max = get_mmvq_mmid_max_batch_for_moe(src0->type, cc, src0->ne[2], down->src[2] ? down->src[2]->ne[0] : 0);
     return ggml_cuda_match_mul_mat_id_reduce_impl(
         cgraph,
         raw_idx,

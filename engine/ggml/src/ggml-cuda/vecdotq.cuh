@@ -1461,6 +1461,31 @@ static __device__ __forceinline__ uint32_t load_q45_k_scales_packed(const uint16
 // without DRAM refetches.
 
 template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_q8_0_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        v[i] = get_int_b2<stream>(bq8_0->qs, iqs + i);
+    }
+    const float d8_0 = ggml_cuda_ld_weight<stream>(&bq8_0->d);
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j * stride_col_y + kby];
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+            sumi = ggml_cuda_dp4a(v[i], get_int_b4(bq8_1->qs, iqs + i), sumi);
+        }
+        acc[j] += d8_0 * __low2float(bq8_1->ds) * (float) sumi;
+    }
+}
+
+template <int ncols_dst, bool stream = false>
 static __device__ __forceinline__ void vec_dot_q4_K_q8_1_ncols(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
     const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {

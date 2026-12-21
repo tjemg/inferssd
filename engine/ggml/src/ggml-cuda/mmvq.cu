@@ -50,6 +50,7 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
 
 static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
             return true;
@@ -62,7 +63,9 @@ template <ggml_type type, int ncols_dst, bool stream>
 static __device__ __forceinline__ void vec_dot_q_cuda_ncols(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
         const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        vec_dot_q8_0_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_Q4_K) {
         vec_dot_q4_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     } else if constexpr (type == GGML_TYPE_Q5_K) {
         vec_dot_q5_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
@@ -303,6 +306,39 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
+int get_mmvq_mmid_max_batch_for_moe(ggml_type type, int cc, int64_t n_experts, int64_t n_expert_used) {
+    const int base = get_mmvq_mmid_max_batch(type, cc);
+    if (base < MMVQ_MAX_BATCH_SIZE || n_experts < 64 || n_expert_used <= 0) {
+        return base;
+    }
+    // For sparse high-expert-count MoE, when expected tokens per expert <= 2.0, MMVQ avoids
+    // MMQ padding/sorting overhead and preserves fused MoE down+reduce.
+    const int64_t sparse_cap = (2 * n_experts) / n_expert_used;
+    const int64_t limit = std::min<int64_t>(MMVQ_MOE_MAX_BATCH_SIZE, std::max<int64_t>(base, sparse_cap));
+    return (int) limit;
+}
+
+// Helper to pick token warps per block <= max_warps minimizing wasted warps across grid tiles.
+static uint32_t pick_moe_tok_warps(uint32_t ncols_dst, uint32_t max_warps) {
+    if (ncols_dst <= max_warps) {
+        return ncols_dst;
+    }
+    uint32_t best_w = max_warps;
+    uint32_t best_padded = UINT32_MAX;
+    for (uint32_t w = max_warps; w >= 1u; --w) {
+        const uint32_t blocks = (ncols_dst + w - 1u) / w;
+        const uint32_t padded = blocks * w;
+        if (padded < best_padded) {
+            best_padded = padded;
+            best_w = w;
+            if (padded == ncols_dst) {
+                break;
+            }
+        }
+    }
+    return best_w;
+}
+
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
@@ -325,7 +361,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id) {
+static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, int batch_mode = 0) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
             case 1:
@@ -338,6 +374,15 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 7:
             case 8:
                 return 2;
+            case 9:
+            case 10:
+            case 11:
+            case 12:
+            case 13:
+            case 14:
+            case 15:
+            case 16:
+                return batch_mode == 1 ? 1 : (batch_mode == 2 ? 4 : 2);
             default:
                 return 1;
         }
@@ -403,14 +448,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     return 1;
 }
 
-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, int batch_mode = 0, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN) {
         switch (ncols_dst) {
             case 1:
-                if (type == GGML_TYPE_IQ4_XS && !small_k) {
+                if (type == GGML_TYPE_IQ4_XS && batch_mode == 0) {
                     return 2;
                 }
-                return small_k ? nwarps : 1;
+                return batch_mode != 0 ? nwarps : 1;
             case 2:
             case 3:
             case 4:
@@ -419,6 +464,15 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             case 7:
             case 8:
                 return 2;
+            case 9:
+            case 10:
+            case 11:
+            case 12:
+            case 13:
+            case 14:
+            case 15:
+            case 16:
+                return batch_mode == 2 ? 1 : 2;
             default:
                 return 1;
         }
@@ -426,8 +480,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int ncols_dst, bool has_fusion, int batch_mode = 0>
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), batch_mode)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -440,8 +494,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, batch_mode);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, batch_mode, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
@@ -580,23 +634,25 @@ static __global__ void mul_mat_vec_q(
         (void) tmp_shared_gate;
     }
 
-    if (threadIdx.y > 0) {
+    if constexpr (nwarps > 1) {
+        if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[i][j];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[i][j];
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[i][j];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[i][j];
+                        }
                     }
                 }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
     }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
@@ -690,7 +746,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<stream>(type);
 
-    const uint32_t token_idx        = threadIdx.y;
+    const uint32_t token_idx        = blockIdx.z * blockDim.y + threadIdx.y;
     const uint32_t row0_u           = (uint32_t) c_rows_per_block * (blockIdx.x * blockDim.z + threadIdx.z);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
@@ -741,6 +797,9 @@ static __global__ void mul_mat_vec_q_moe(
         float result;
         if constexpr (c_rows_per_block == 2) {
             result = threadIdx.x == 0 ? tmp[0] : tmp[1];
+        } else if constexpr (c_rows_per_block == 4) {
+            result = threadIdx.x < 2 ? (threadIdx.x == 0 ? tmp[0] : tmp[1])
+                                     : (threadIdx.x == 2 ? tmp[2] : tmp[3]);
         } else {
             result = tmp[threadIdx.x];
         }
@@ -751,16 +810,16 @@ static __global__ void mul_mat_vec_q_moe(
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false) {
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id);
-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+        const int warp_size, const mmvq_parameter_table_id table_id, const int batch_mode = 0) {
+    const int nwarps = calc_nwarps(type, ncols_dst, table_id, batch_mode);
+    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, batch_mode, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false>
+template<ggml_type type, int c_ncols_dst, int batch_mode = 0>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -773,7 +832,7 @@ static void mul_mat_vec_q_switch_fusion(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
-            mul_mat_vec_q<type, c_ncols_dst, true, small_k><<<block_nums, block_dims, nbytes_shared, stream>>>
+            mul_mat_vec_q<type, c_ncols_dst, true, batch_mode><<<block_nums, block_dims, nbytes_shared, stream>>>
                 (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -783,13 +842,13 @@ static void mul_mat_vec_q_switch_fusion(
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
-    mul_mat_vec_q<type, c_ncols_dst, false, small_k><<<block_nums, block_dims, nbytes_shared, stream>>>
+    mul_mat_vec_q<type, c_ncols_dst, false, batch_mode><<<block_nums, block_dims, nbytes_shared, stream>>>
         (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false>
+template<ggml_type type, int c_ncols_dst, int batch_mode = 0>
 static void mul_mat_vec_q_switch_fusion_runtime(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -799,7 +858,7 @@ static void mul_mat_vec_q_switch_fusion_runtime(
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
         const uint32_t ids_stride, cudaStream_t stream) {
 
-    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, small_k>(
+    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, batch_mode>(
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst, block_nums, block_dims, nbytes_shared,
@@ -813,12 +872,40 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int cc, const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+        const int cc, const int warp_size, const int nchannels_x, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_warp = 2; // 2 gives best perf based on tuning
-    // get_mmvq_mmid_max_batch* is >= 4 for every supported arch and quant type,
-    // so packing up to 4 warps/block always respects __launch_bounds__.
     const int max_warps = get_mmvq_mmid_max_batch(type, cc);
+    const uint32_t tok_warps = pick_moe_tok_warps(ncols_dst, (uint32_t) max_warps);
+    const uint32_t nblocks_tok = (ncols_dst + tok_warps - 1u) / tok_warps;
+    // Stream single-token expert weights with evict-first loads; keep L2 caching enabled for
+    // batched MoE (ncols_dst > 1) to preserve cross-token expert weight reuse.
+    const bool sparse_stream = (ncols_dst == 1u);
+    GGML_UNUSED(nchannels_x);
+
+    // At batched sparse MoE (ncols_dst > 1) with ample rows, 4 rows/warp halves quantized y L1/L2 traffic
+    // while still launching thousands of blocks across SMs.
+    if (ncols_dst > 1u && nrows_x >= 512u && (nrows_x % 4u) == 0u) {
+        constexpr int rows_per_warp = 4;
+        const int64_t nblocks_rows = (int64_t) nrows_x / rows_per_warp;
+        const dim3 block_nums((unsigned int) nblocks_rows, (unsigned int) nchannels_dst, (unsigned int) nblocks_tok);
+        const dim3 block_dims((unsigned int) warp_size, (unsigned int) tok_warps, 1u);
+        if (sparse_stream) {
+            mul_mat_vec_q_moe<type, rows_per_warp, true><<<block_nums, block_dims, 0, stream>>>(
+                vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            mul_mat_vec_q_moe<type, rows_per_warp, false><<<block_nums, block_dims, 0, stream>>>(
+                vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
+        return;
+    }
+
+    constexpr int rows_per_warp = 2; // 2 gives best perf for low batch / small nrows
     const int64_t total_row_warps = ((int64_t) nrows_x + rows_per_warp - 1) / rows_per_warp * nchannels_dst;
     uint32_t row_warps = 1;
     if (ncols_dst > 0 && ncols_dst <= 2 && total_row_warps >= 512) {
@@ -828,12 +915,10 @@ static void mul_mat_vec_q_moe_launch(
     }
     const int64_t rows_per_block = (int64_t) rows_per_warp * row_warps;
     const int64_t nblocks_rows = ((int64_t) nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums((unsigned int) nblocks_rows, (unsigned int) nchannels_dst, 1);
-    const dim3 block_dims((unsigned int) warp_size, (unsigned int) ncols_dst, (unsigned int) row_warps);
+    const dim3 block_nums((unsigned int) nblocks_rows, (unsigned int) nchannels_dst, (unsigned int) nblocks_tok);
+    const dim3 block_dims((unsigned int) warp_size, (unsigned int) tok_warps, (unsigned int) row_warps);
 
-    // Stream single-token MoE expert weights with evict-first loads (top-k without replacement reads each
-    // expert once); keep caching enabled when ncols_dst > 1 to preserve cross-token expert reuse.
-    if (ncols_dst == 1) {
+    if (sparse_stream) {
         mul_mat_vec_q_moe<type, rows_per_warp, true><<<block_nums, block_dims, 0, stream>>>(
             vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
@@ -853,8 +938,8 @@ static void mul_mat_vec_q_moe_launch(
 // outside the expert loop. Uses deterministic intra-block split (e_warps = 2, zero atomics) when
 // ncols_dst == 1, nrows_x <= 2048, and n_expert_used >= 4 to keep high-SM GPUs saturated.
 // Note: `prior` and `dst` intentionally omit __restrict__ to permit exact in-place ADD(prior, moe_out).
-template <ggml_type type, bool stream, int e_warps>
-__launch_bounds__((stream ? 4 : MMVQ_MAX_BATCH_SIZE) * ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, bool stream, int e_warps, int c_rows_per_warp = 1>
+__launch_bounds__(((e_warps > 1 ? 4 : MMVQ_MAX_BATCH_SIZE)) * ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_reduce(
         const void * __restrict__    vx,
         const void * __restrict__    vy,
@@ -878,6 +963,7 @@ static __global__ void mul_mat_vec_q_moe_reduce(
         const uint32_t               stride_col_prior,
         const uint32_t               stride_col_dst) {
     static_assert(e_warps == 1 || e_warps == 2, "unsupported e_warps");
+    static_assert(c_rows_per_warp == 1 || (c_rows_per_warp == 2 && e_warps == 1), "unsupported c_rows_per_warp");
 
     constexpr int qk              = ggml_cuda_type_traits<type>::qk;
     constexpr int qi              = ggml_cuda_type_traits<type>::qi;
@@ -887,12 +973,12 @@ static __global__ void mul_mat_vec_q_moe_reduce(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<stream>(type);
 
-    const uint32_t token_idx = (e_warps > 1) ? 0u : threadIdx.y;
+    const uint32_t token_idx = (e_warps > 1) ? 0u : (blockIdx.y * blockDim.y + threadIdx.y);
     const uint32_t e_start   = (e_warps > 1) ? threadIdx.y : 0u;
-    const uint32_t row0      = blockIdx.x * blockDim.z + threadIdx.z;
+    const uint32_t row0      = (uint32_t) c_rows_per_warp * (blockIdx.x * blockDim.z + threadIdx.z);
     const bool     active    = (row0 < nrows_x) && (token_idx < ncols_dst);
 
-    float acc = 0.0f;
+    float acc[c_rows_per_warp] = {0.0f};
     if (active) {
         const int blocks_per_row_x = (int) (ncols_x / qk);
         const int row_kbx_offset   = (int) (row0 * stride_row_x);
@@ -912,23 +998,35 @@ static __global__ void mul_mat_vec_q_moe_reduce(
             const block_q8_1 * y         = y_tok + (size_t) channel_y * stride_channel_y;
             const char *       vx_e      = ((const char *) vx) + (size_t) channel_x * stride_channel_x_bytes;
 
-            float dot_e = 0.0f;
+            float dot_e[c_rows_per_warp] = {0.0f};
             for (int kbx = lane_kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int kby = kbx * (qk / QK8_1);
-                dot_e += vec_dot_q_cuda(vx_e, &y[kby], row_kbx_offset + kbx, lane_kqs);
+#pragma unroll
+                for (int r = 0; r < c_rows_per_warp; ++r) {
+                    if (r == 0 || row0 + (uint32_t) r < nrows_x) {
+                        dot_e[r] += vec_dot_q_cuda(vx_e, &y[kby], row_kbx_offset + r * (int) stride_row_x + kbx, lane_kqs);
+                    }
+                }
             }
-            acc += probs_tok ? (probs_tok[(size_t) e * probs_stride_e] * dot_e) : dot_e;
+            const float w = probs_tok ? probs_tok[(size_t) e * probs_stride_e] : 1.0f;
+#pragma unroll
+            for (int r = 0; r < c_rows_per_warp; ++r) {
+                acc[r] += w * dot_e[r];
+            }
         }
 
         // Uniform across the warp: `active` depends only on (row0, token_idx).
-        acc = warp_reduce_sum<warp_size>(acc);
+#pragma unroll
+        for (int r = 0; r < c_rows_per_warp; ++r) {
+            acc[r] = warp_reduce_sum<warp_size>(acc[r]);
+        }
     }
 
     if constexpr (e_warps > 1) {
         // Every thread in the block participates unconditionally in __syncthreads() (safe for odd nrows_x).
         __shared__ float smem[2][e_warps];
         if (threadIdx.x == 0) {
-            smem[threadIdx.z][threadIdx.y] = acc;
+            smem[threadIdx.z][threadIdx.y] = acc[0];
         }
         __syncthreads();
         if (active && threadIdx.y == 0 && threadIdx.x == 0) {
@@ -943,11 +1041,12 @@ static __global__ void mul_mat_vec_q_moe_reduce(
             dst[(size_t) token_idx * stride_col_dst + row0] = total;
         }
     } else {
-        if (active && threadIdx.x == 0) {
+        if (active && threadIdx.x < c_rows_per_warp && (c_rows_per_warp == 1 || row0 + threadIdx.x < nrows_x)) {
+            float val = (c_rows_per_warp == 2) ? (threadIdx.x == 0 ? acc[0] : acc[1]) : acc[0];
             if (prior) {
-                acc += prior[(size_t) token_idx * stride_col_prior + row0];
+                val += prior[(size_t) token_idx * stride_col_prior + row0 + threadIdx.x];
             }
-            dst[(size_t) token_idx * stride_col_dst + row0] = acc;
+            dst[(size_t) token_idx * stride_col_dst + row0 + threadIdx.x] = val;
         }
     }
 }
@@ -993,12 +1092,16 @@ static void mul_mat_vec_q_moe_reduce_launch(
         }
     } else {
         constexpr int e_warps = 1;
-        const uint32_t row_warps = ncols_dst < 4u ? (4u / ncols_dst) : 1u;
-        const uint32_t nblocks = (nrows_x + row_warps - 1u) / row_warps;
-        const dim3 block_nums(nblocks, 1u, 1u);
-        const dim3 block_dims((unsigned int) warp_size, ncols_dst, row_warps);
+        const uint32_t tok_warps = pick_moe_tok_warps(ncols_dst, (uint32_t) MMVQ_MAX_BATCH_SIZE);
+        const uint32_t nblocks_tok = (ncols_dst + tok_warps - 1u) / tok_warps;
+        constexpr uint32_t rows_per_warp = 2u;
+        const uint32_t row_warps = tok_warps < 4u ? (4u / tok_warps) : 1u;
+        const uint32_t rows_per_block = rows_per_warp * row_warps;
+        const uint32_t nblocks = (nrows_x + rows_per_block - 1u) / rows_per_block;
+        const dim3 block_nums(nblocks, nblocks_tok, 1u);
+        const dim3 block_dims((unsigned int) warp_size, tok_warps, row_warps);
         GGML_ASSERT(block_dims.x * block_dims.y * block_dims.z <= 512u);
-        mul_mat_vec_q_moe_reduce<type, false, e_warps><<<block_nums, block_dims, 0, stream>>>(
+        mul_mat_vec_q_moe_reduce<type, false, e_warps, (int) rows_per_warp><<<block_nums, block_dims, 0, stream>>>(
             vx, vy, ids, probs, prior, dst, ncols_x, nrows_x, n_experts, n_expert_used,
             nchannels_y, ncols_dst, stride_row_x, stride_channel_x_bytes,
             stride_channel_y, stride_col_y, ids_stride, probs_stride_e, probs_stride_t,
@@ -1125,10 +1228,10 @@ static char * mmvq_quantize_src1_q8_1(
     bool quantize_with_sum = req_need_sum;
     char * src1_q8_1 = nullptr;
 
-    if (ne11 >= 1 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
-        ne12 >= 1 && ne12 <= MMVQ_MAX_BATCH_SIZE &&
-        ne13 >= 1 && ne13 <= MMVQ_MAX_BATCH_SIZE &&
-        ne11 * ne12 * ne13 <= MMVQ_MAX_BATCH_SIZE) {
+    if (ne11 >= 1 && ne11 <= MMVQ_DENSE_MAX_BATCH_SIZE &&
+        ne12 >= 1 && ne12 <= MMVQ_DENSE_MAX_BATCH_SIZE &&
+        ne13 >= 1 && ne13 <= MMVQ_DENSE_MAX_BATCH_SIZE &&
+        ne11 * ne12 * ne13 <= MMVQ_DENSE_MAX_BATCH_SIZE) {
         src1_q8_1 = (char *) ggml_cuda_activation_quant_reuse_acquire(
             ctx, src1, GGML_CUDA_ACTIVATION_QUANT_Q8_1, src1_q8_1_size,
             req_need_sum, reuse_hit, quantize_with_sum);
@@ -1165,7 +1268,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ncols_dst <= (ids ? MMVQ_MOE_MAX_BATCH_SIZE : MMVQ_DENSE_MAX_BATCH_SIZE));
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1221,15 +1324,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return use;
     };
 
-    // The dedicated MoE kernel does not consume fusion arguments. Preserve
-    // gate/activation/bias work by using the generic fused kernel when needed.
     if (has_ids && !has_fusion) {
-        // MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, cc, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, cc, warp_size, nchannels_x, nchannels_dst, stream);
         return;
     }
 
@@ -1321,6 +1421,214 @@ static void mul_mat_vec_q_switch_ncols_dst(
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                   dims.first, dims.second, 0, ids_stride, stream);
+        } break;
+        case 9: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 9;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 10: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 10;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 11: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 11;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 12: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 12;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 13: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 13;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 14: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 14;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 15: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 15;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
+        } break;
+        case 16: {
+            if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+                constexpr int c_ncols_dst = 16;
+                if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_x <= 512) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/1);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 1>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else if (table_id == MMVQ_PARAMETERS_GENERIC && nrows_x <= 384) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/2);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 2>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                } else {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, /*batch_mode=*/0);
+                    mul_mat_vec_q_switch_fusion_runtime<type, c_ncols_dst, 0>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                          sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                          dims.first, dims.second, 0, ids_stride, stream);
+                }
+            } else {
+                GGML_ABORT("unsupported extended MMVQ batch for type");
+            }
         } break;
         default:
             GGML_ABORT("fatal error");
@@ -1502,7 +1810,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MOE_MAX_BATCH_SIZE);
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
@@ -1510,7 +1818,7 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
     if (fusion) {
-        GGML_ASSERT( !ids || dst->ne[2] == 1);
+        GGML_ASSERT( !ids || dst->ne[2] <= MMVQ_MOE_MAX_BATCH_SIZE);
         GGML_ASSERT(  ids || dst->ne[1] == 1);
 
         if (fusion->x_bias) {
@@ -1603,7 +1911,7 @@ void ggml_cuda_mul_mat_vec_q_moe_reduce(
     GGML_ASSERT(nrows_x > 0 && dst->ne[0] == nrows_x && dst->ne[1] == ncols_dst);
     GGML_ASSERT(src0->ne[3] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
     GGML_ASSERT(n_experts > 0 && n_expert_used >= 2 && n_expert_used <= GGML_CUDA_MOE_REDUCE_MAX_EXPERTS);
-    GGML_ASSERT(ncols_dst >= 1 && ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ncols_dst >= 1 && ncols_dst <= MMVQ_MOE_MAX_BATCH_SIZE);
     GGML_ASSERT(nchannels_y == 1 || nchannels_y == n_expert_used);
 
     cudaStream_t stream = ctx.stream();

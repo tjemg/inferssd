@@ -99,16 +99,18 @@ static __global__ void mul_mat_vec_f(
         buf_iw_gate = (float *) (data_mmv + warp_size*sizeof(float));
     }
 
-    if (block_size > warp_size) {
-        if (tid < warp_size) {
-            buf_iw[tid] = 0.0f;
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    buf_iw_gate[tid] = 0.0f;
+    if constexpr (ncols_dst == 1 || has_fusion) {
+        if (block_size > warp_size) {
+            if (tid < warp_size) {
+                buf_iw[tid] = 0.0f;
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        buf_iw_gate[tid] = 0.0f;
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     float sumf[ncols_dst] = {0.0f};
@@ -298,6 +300,38 @@ static __global__ void mul_mat_vec_f(
         static_assert(std::is_same_v<T, void>, "unsupported type");
     }
 
+    if constexpr (ncols_dst > 1 && !has_fusion) {
+        constexpr int nwarps = block_size / warp_size;
+        const int warp_id = tid / warp_size;
+        const int lane_id = tid % warp_size;
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            if constexpr (nwarps > 1) {
+                if (lane_id == 0) {
+                    buf_iw[j * nwarps + warp_id] = sumf[j];
+                }
+            }
+        }
+        if constexpr (nwarps > 1) {
+            __syncthreads();
+            if (tid >= ncols_dst) {
+                return;
+            }
+            float acc = 0.0f;
+#pragma unroll
+            for (int w = 0; w < nwarps; ++w) {
+                acc += buf_iw[tid * nwarps + w];
+            }
+            dst[tid*stride_col_dst + row] = acc;
+            return;
+        }
+        if (tid >= ncols_dst) {
+            return;
+        }
+        dst[tid*stride_col_dst + row] = sumf[tid];
+        return;
+    } else {
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
         sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
@@ -371,6 +405,7 @@ static __global__ void mul_mat_vec_f(
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, glu_op, gate_x, x_bias, gate_bias, sumf_gate);
     }
+    }
 }
 
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
@@ -429,6 +464,7 @@ void launch_mul_mat_vec_f_cuda(
     if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
     }
+
     for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
         const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
         if (niter < niter_best) {
@@ -438,8 +474,23 @@ void launch_mul_mat_vec_f_cuda(
     }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    if constexpr (ncols_dst > 1 && !is_multi_token_id) {
+        if (!ids && !has_fusion && nrows <= 4 && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1) {
+            // Map each output column to a parallel blockIdx.y slice when nrows is tiny (e.g. 1-row router).
+            launch_mul_mat_vec_f_cuda<T, type_acc, 1, false>(
+                x, y, nullptr, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                /*nchannels_x=*/1, /*nchannels_y=*/ncols_dst, /*nchannels_dst=*/ncols_dst,
+                /*stride_channel_x=*/0, /*stride_channel_y=*/stride_col_y, /*stride_channel_dst=*/stride_col_dst,
+                nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                nsamples_or_ntokens, ids_stride, stream);
+            return;
+        }
+    }
 
-    const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+    const int nwarps_best = (int) (block_size_best / warp_size);
+    const int nbytes_shared = (ncols_dst > 1 && !has_fusion)
+        ? (int) (ncols_dst * nwarps_best * sizeof(float))
+        : (warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0));
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(block_size_best, 1, 1);
     switch (block_size_best) {
@@ -587,6 +638,94 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
                  stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
                  nsamples_dst, ids_stride, stream);
+            break;
+        case 9:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 9>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 10:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 10>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 11:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 11>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 12:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 12>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 13:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 13>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 14:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 14>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 15:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 15>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
+            break;
+        case 16:
+            if constexpr (std::is_same_v<T, float>) {
+                launch_mul_mat_vec_f_cuda<T, type_acc, 16>
+                    (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                     stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     nsamples_dst, ids_stride, stream);
+            } else {
+                GGML_ABORT("fatal error");
+            }
             break;
         default:
             GGML_ABORT("fatal error");
@@ -796,6 +935,9 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
     switch (type) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                if (src0_ne[1] <= 1024 && ne11 <= 16) {
+                    return true;
+                }
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
