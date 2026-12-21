@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1546,14 +1547,20 @@ int main() {
                         pressured / 1048576.0, restored / 1048576.0, before, after);
                 }
 
-                // 11f: Post-prefill decode regrowth refills newly regrown empty slots directly
-                // from host RAM (via set_ram_fetch) with hot un-seeded prompt experts.
-                if (provider->policy && provider->policy->set_ram_fetch && after / 16 < 255) {
+                // 11f: Post-prefill decode regrowth budget enforcement (first transfer) and
+                // reuse-filtered RAM-to-VRAM refill.
+                if (provider->policy && provider->policy->set_ram_fetch && provider->host &&
+                        after < before && after / 16 < 127) {
                     const size_t r0 = big_layout.formats.front().role[0].bytes;
                     const size_t r1 = big_layout.formats.front().role[1].bytes;
                     const size_t r2 = big_layout.formats.front().role[2].bytes;
                     std::vector<ssd_vram_request> reqs(256);
-                    std::vector<int32_t> routes(256, 64);
+                    // Experts 0..127 have rel ~= 1.98 (heat ~= 0.99 >= 0.625); 0..~75 are reserved
+                    // as pending seeds, leaving expert 127 un-seeded and hot. Expert 128 has
+                    // rel ~= 1.004 (heat ~= 0.502 > 0, below warm_seed_min_rel * 0.5 = 0.625).
+                    std::vector<int32_t> routes(256, 1);
+                    for (int e = 0; e < 128; ++e) { routes[size_t(e)] = 128; }
+                    routes[128] = 65;
                     std::vector<int> prefill_slots(256, -1);
                     for (int e = 0; e < 256; ++e) {
                         reqs[size_t(e)] = make_request(0, e, 1.0f, r0, r1, r2);
@@ -1563,51 +1570,218 @@ int main() {
                         provider->api->destroy(rtier);
                         fail(err);
                     }
-                    // Cancel any prefill residency lease before completing the phase to decode.
                     (void) provider->prefill->cancel(rtier, err, sizeof(err));
 
                     struct refill_fixture {
-                        int32_t target_expert = 255;
-                        ssd_vram_request req = {};
+                        int32_t hot_expert = 127;
+                        int32_t cold_expert = 128;
+                        ssd_vram_request hot_req = {};
+                        ssd_vram_request cold_req = {};
                         std::vector<uint8_t> role_buf;
                         int fetches = 0;
                     } rf;
-                    rf.req = reqs[size_t(rf.target_expert)];
+                    rf.hot_req = reqs[size_t(rf.hot_expert)];
+                    rf.cold_req = reqs[size_t(rf.cold_expert)];
                     rf.role_buf.assign(std::max({ r0, r1, r2 }), uint8_t(0x2a));
                     provider->policy->set_ram_holds(rtier, [](void * arg, int32_t layer, int32_t expert) -> int {
                         const auto * f = static_cast<const refill_fixture *>(arg);
-                        return (layer == 0 && expert == f->target_expert) ? 1 : 0;
+                        return (layer == 0 && (expert == f->hot_expert || expert == f->cold_expert)) ? 1 : 0;
                     }, &rf);
                     provider->policy->set_ram_fetch(rtier, [](void * arg, int32_t layer, int32_t expert,
                             ssd_vram_request * req_out, const void * data_out[3]) -> int {
                         auto * f = static_cast<refill_fixture *>(arg);
-                        if (layer != 0 || expert != f->target_expert || !req_out || !data_out) { return 0; }
-                        *req_out = f->req;
+                        if (layer != 0 || !req_out || !data_out) { return 0; }
+                        if (expert == f->hot_expert) { *req_out = f->hot_req; }
+                        else if (expert == f->cold_expert) { *req_out = f->cold_req; }
+                        else { return 0; }
                         data_out[0] = f->role_buf.data();
                         data_out[1] = f->role_buf.data();
                         data_out[2] = f->role_buf.data();
                         ++f->fetches;
                         return 1;
                     }, &rf);
+
+                    ssd_vram_host_costs hc = {};
+                    provider->host->costs2(rtier, &hc);
+                    const double est_copy_us = hc.pageable_us_per_mb > 0.0
+                        ? (double(r0 + r1 + r2) / 1e6) * hc.pageable_us_per_mb
+                        : 0.0;
+
+                    // 11f-1: Immediate phase_complete(1) after a brief prefill must enforce the
+                    // workload time budget even on the very first transfer (zero refills).
                     if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
                         provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
                         provider->policy->set_ram_holds(rtier, nullptr, nullptr);
                         provider->api->destroy(rtier);
                         fail(err);
                     }
-                    uint8_t is_held = 0;
-                    provider->residency->held(rtier, 0, &rf.target_expert, 1, &is_held);
+                    uint8_t held_hot = 0, held_cold = 0;
+                    provider->residency->held(rtier, 0, &rf.hot_expert, 1, &held_hot);
+                    provider->residency->held(rtier, 0, &rf.cold_expert, 1, &held_cold);
+                    if (est_copy_us > 1000.0 && (rf.fetches != 0 || held_hot != 0)) {
+                        provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                        provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                        provider->api->destroy(rtier);
+                        fail("post-prefill refill bypassed workload time budget on first transfer");
+                    }
+
+                    // 11f-2: With sufficient prefill duration so 0.5% time budget covers one copy,
+                    // hot un-seeded expert 127 is refilled while low-reuse expert 128 is skipped.
+                    const double needed_prefill_ms = est_copy_us > 0.0 ? (est_copy_us / 0.005) / 1000.0 : 50.0;
+                    if (needed_prefill_ms <= 3500.0) {
+                        rf.fetches = 0;
+                        if (provider->api->begin(rtier, 4, 0, 0, err, sizeof(err)) ||
+                            provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
+                        const size_t avail_f = query_heap_free();
+                        if (avail_f >= margin && avail_f - target <= buft_max) {
+                            ggml_backend_buffer_t s2 = ggml_backend_buft_alloc_buffer(dev_buft, avail_f - target);
+                            if (!s2) { fail("Vulkan refill test scratch allocation failed"); }
+                            if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
+                            ggml_backend_buffer_free(s2);
+                            if (provider->prefill->seed_routes(rtier, routes.data(), 256, err, sizeof(err)) ||
+                                provider->prefill->prepare(rtier, reqs.data(), 256, prefill_slots.data(), err, sizeof(err))) {
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            (void) provider->prefill->cancel(rtier, err, sizeof(err));
+                            const int wait_ms = std::max(50, int(std::ceil(needed_prefill_ms)) + 150);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+                            if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                                provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                                provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            held_hot = held_cold = 0;
+                            provider->residency->held(rtier, 0, &rf.hot_expert, 1, &held_hot);
+                            provider->residency->held(rtier, 0, &rf.cold_expert, 1, &held_cold);
+                            if (rf.fetches != 1 || !held_hot || held_cold) {
+                                provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                                provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                                provider->api->destroy(rtier);
+                                fail("post-prefill refill did not selectively refill hot expert and skip low-reuse expert");
+                            }
+                            std::printf("  PASS decode_regrowth_ram_refill (hot=%d held=%d, cold=%d held=%d, fetches=%d, copy=%.1f ms)\n",
+                                rf.hot_expert, int(held_hot), rf.cold_expert, int(held_cold), rf.fetches, est_copy_us / 1000.0);
+                        }
+                    }
                     provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
                     provider->policy->set_ram_holds(rtier, nullptr, nullptr);
-                    if (rf.fetches != 1 || !is_held) {
-                        provider->api->destroy(rtier);
-                        fail("post-prefill decode regrowth did not refill hot RAM expert into regrown slot");
-                    }
-                    std::printf("  PASS decode_regrowth_ram_refill (expert=%d, fetches=%d)\n",
-                        rf.target_expert, rf.fetches);
                 }
             }
             provider->api->destroy(rtier);
+
+            // 11g: Two-block reclamation invariant (F3):
+            //   - Soft headroom deficit > 1 block with zero raw deficit must stop at 1 remaining block
+            //     (refreshing armed headroom after block 1 is freed, preserving the final block).
+            //   - Hard raw shortfall > 1 block must reclaim both blocks so the allocation succeeds.
+            {
+                std::vector<ggml_backend_buffer_t> fillers;
+                const size_t max_chunk = std::min(buft_max, size_t(1024ull << 20));
+                while (true) {
+                    const size_t cur_free = query_heap_free();
+                    if (cur_free <= (1056ull << 20)) { break; }
+                    size_t chunk = cur_free - (1008ull << 20);
+                    chunk = std::min(chunk, max_chunk);
+                    chunk = (chunk / (1ull << 20)) * (1ull << 20);
+                    if (chunk < (16ull << 20)) { break; }
+                    ggml_backend_buffer_t fbuf = ggml_backend_buft_alloc_buffer(dev_buft, chunk);
+                    if (!fbuf) { break; }
+                    fillers.push_back(fbuf);
+                }
+
+                ssd::gpu::testing::tier_options two_opts = rec_opts;
+                two_opts.max_slots = 16; // exactly 2 blocks of 8 slots (~204 MiB each on big_layout)
+                void * tier2 = provider->testing->create(UINT64_MAX, &two_opts, err, sizeof(err));
+                if (!tier2) {
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                if (provider->api->declare(tier2, &big_layout.c, err, sizeof(err)) ||
+                    provider->elastic->reserve(tier2, err, sizeof(err)) ||
+                    provider->elastic->phase_complete(tier2, 1, err, sizeof(err))) {
+                    provider->api->destroy(tier2);
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                int slots_two = 0;
+                if (provider->elastic->preload_slots(tier2, &slots_two, err, sizeof(err))) {
+                    provider->api->destroy(tier2);
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                const size_t free_two = query_heap_free();
+                const size_t block_bytes = 8 * size_t(slot_bytes);
+                if (slots_two == 16 && free_two > (256ull << 20) && free_two < (740ull << 20) &&
+                        block_bytes > (128ull << 20)) {
+                    // 11g-1: Soft headroom deficit (512 - 128 = 384 MiB > 1 block ~204 MiB) with zero raw deficit.
+                    const size_t soft_need = ((free_two - (128ull << 20)) / (1ull << 20)) * (1ull << 20);
+                    if (soft_need > 0 && soft_need < free_two && soft_need <= buft_max &&
+                            (margin - (free_two - soft_need)) > block_bytes) {
+                        if (provider->api->begin(tier2, 1, 0, 0, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+                        ggml_backend_buffer_t soft_buf = ggml_backend_buft_alloc_buffer(dev_buft, soft_need);
+                        int slots_after_soft = -1;
+                        if (!soft_buf || provider->elastic->preload_slots(tier2, &slots_after_soft, err, sizeof(err))) {
+                            if (soft_buf) { ggml_backend_buffer_free(soft_buf); }
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail("two-block soft headroom allocation failed");
+                        }
+                        ggml_backend_buffer_free(soft_buf);
+                        if (slots_after_soft != 8) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            std::fprintf(stderr, "two-block soft headroom left %d slots (expected 8)\n", slots_after_soft);
+                            fail("headroom-only reclamation consumed the final elastic block");
+                        }
+                        if (provider->elastic->phase_complete(tier2, 1, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+
+                        // 11g-2: Hard raw shortfall exceeding 1 block (> 204 MiB) must consume both blocks.
+                        int slots_before_hard = 0;
+                        if (provider->elastic->preload_slots(tier2, &slots_before_hard, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+                        const size_t free_hard = query_heap_free();
+                        const size_t hard_need = ((free_hard + block_bytes + (64ull << 20)) / (1ull << 20)) * (1ull << 20);
+                        if (slots_before_hard == 16 && hard_need <= buft_max) {
+                            if (provider->api->begin(tier2, 2, 0, 0, err, sizeof(err))) {
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                fail(err);
+                            }
+                            ggml_backend_buffer_t hard_buf = ggml_backend_buft_alloc_buffer(dev_buft, hard_need);
+                            int slots_after_hard = -1;
+                            if (!hard_buf || provider->elastic->preload_slots(tier2, &slots_after_hard, err, sizeof(err))) {
+                                if (hard_buf) { ggml_backend_buffer_free(hard_buf); }
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                fail("two-block hard raw shortfall allocation failed to reclaim both blocks");
+                            }
+                            ggml_backend_buffer_free(hard_buf);
+                            if (slots_after_hard != 0) {
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                std::fprintf(stderr, "two-block hard shortfall left %d slots (expected 0)\n", slots_after_hard);
+                                fail("hard raw shortfall did not reclaim final elastic block");
+                            }
+                            std::printf("  PASS two_block_reclaim_boundary (soft: 16 -> %d slots, hard: 16 -> %d slots)\n",
+                                slots_after_soft, slots_after_hard);
+                        }
+                    }
+                }
+                provider->api->destroy(tier2);
+                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+            }
         }
     }
 

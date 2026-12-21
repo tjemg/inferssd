@@ -3285,8 +3285,22 @@ static bool ggml_vk_admit_device_local_alloc(
         if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
             return true;
         }
+        // Refresh armed headroom on each iteration so soft reclamation stops once the tier
+        // reaches its final block (oom_reclaimer_headroom() returns 0), while hard raw
+        // shortfalls (strict_deficit > 0) can still reclaim the last block.
+        if (is_primary_heap) {
+            if (device_lock) {
+                device_lock->unlock();
+            }
+            headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
+            if (device_lock) {
+                device_lock->lock();
+            }
+        }
         strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
-        reclaim_deficit = ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes);
+        reclaim_deficit = is_primary_heap
+            ? ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes)
+            : 0;
         // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
         // if reported budget/usage are unchanged despite freeing bytes, stop once reclaimed
         // bytes cover the full initial reclaim deficit (including headroom) and let vkAllocateMemory arbitrate.
