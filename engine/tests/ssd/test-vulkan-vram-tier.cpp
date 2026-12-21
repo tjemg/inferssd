@@ -1492,6 +1492,39 @@ int main() {
                         slots_before_sub, slots_after_sub);
                 }
             }
+
+            // 11e: Simulate lazy scratch growth between layers. Once disarmed, only the
+            // next phase_complete(false) can restore the margin. Leave free memory above
+            // the low watermark so checking just that watermark cannot pass.
+            if (provider->api->begin(rtier, 3, 0, 0, err, sizeof(err)) ||
+                provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
+            const size_t low = rec_opts.low_mib << 20;
+            const size_t margin = rec_opts.margin_mib << 20;
+            const size_t target = (low + margin) / 2;
+            size_t available = 0;
+            ggml_backend_dev_memory(device, &available, &total_vram);
+            int before = 0, after = 0;
+            if (provider->elastic->preload_slots(rtier, &before, err, sizeof(err))) { fail(err); }
+            if (before > 32 && available >= margin && available - target <= buft_max) {
+                ggml_backend_buffer_t scratch = ggml_backend_buft_alloc_buffer(dev_buft, available - target);
+                if (!scratch) { fail("Vulkan inter-layer scratch allocation failed"); }
+                size_t pressured = 0, restored = 0;
+                ggml_backend_dev_memory(device, &pressured, &total_vram);
+                if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err)) ||
+                    provider->elastic->preload_slots(rtier, &after, err, sizeof(err))) { fail(err); }
+                ggml_backend_dev_memory(device, &restored, &total_vram);
+                ggml_backend_buffer_free(scratch);
+                if (pressured > low && pressured < margin) {
+                    // Heap telemetry can lag vkFreeMemory. Count the uniform expert bytes returned.
+                    uint64_t slot_bytes = 0;
+                    for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
+                    if (after >= before || uint64_t(before - after) * slot_bytes < margin - pressured) {
+                        fail("Vulkan layer boundary did not restore prefill headroom");
+                    }
+                    std::printf("  PASS inter_layer_headroom (free %.0f -> %.0f MiB, slots %d -> %d)\n",
+                        pressured / 1048576.0, restored / 1048576.0, before, after);
+                }
+            }
             provider->api->destroy(rtier);
         }
     }
