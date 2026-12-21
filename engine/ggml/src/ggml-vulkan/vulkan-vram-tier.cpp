@@ -105,7 +105,7 @@ struct rolling_samples {
 
 struct vk_tier {
     const tier_options configuration;
-    static constexpr size_t   default_block_slots = 16;
+    static constexpr size_t   default_block_slots = 8;
     // Keep 384 MiB of Vulkan driver/graph headroom so RADV/TTM and WDDM do not
     // spill decode scratch or staging buffers to host GTT when VRAM is >99% full.
     static constexpr size_t   driver_margin_mib = 384;
@@ -202,6 +202,8 @@ struct vk_tier {
     void * ram_holds_arg = nullptr;
     ssd_vram_ram_demote_fn ram_demote = nullptr;
     void * ram_demote_arg = nullptr;
+    ssd_vram_ram_fetch_fn ram_fetch = nullptr;
+    void * ram_fetch_arg = nullptr;
     uint64_t demotions_attempted = 0, demotions_saved = 0;
 
     // Decode workspace & async worker state.
@@ -471,6 +473,9 @@ struct vk_tier {
     void mem_info(size_t * free_bytes, size_t * total_bytes) const {
         *free_bytes = 0;
         *total_bytes = 0;
+        if (device >= 0 && vk_device_primary_heap_memory(device, free_bytes, total_bytes)) {
+            return;
+        }
         if (dev) { ggml_backend_dev_memory(dev, free_bytes, total_bytes); }
     }
 
@@ -1128,9 +1133,17 @@ struct vk_tier {
             if (total > 0) {
                 const size_t reserve = prefill_headroom_bytes();
                 constexpr size_t vk_page_bytes = size_t(2) << 20;
-                const size_t shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
+                const size_t raw_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
+                    requested, free_bytes, 0, vk_page_bytes);
+                const size_t full_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
                     requested, free_bytes, reserve, vk_page_bytes);
-                n_blocks = blocks_for_shortfall(shortfall, blocks.size());
+                const size_t raw_blocks = raw_shortfall > 0
+                    ? blocks_for_shortfall(raw_shortfall, blocks.size())
+                    : 0;
+                const size_t headroom_blocks = full_shortfall > 0
+                    ? blocks_for_shortfall(full_shortfall, blocks.size() - 1)
+                    : 0;
+                n_blocks = std::max<size_t>(1, std::max(raw_blocks, headroom_blocks));
             }
         }
         const uint64_t before = capacity_bytes;
@@ -1153,17 +1166,28 @@ struct vk_tier {
         return slots_within(0, usable, logical_max, global);
     }
 
-    void configure_elastic(bool global, size_t logical_max) {
+    size_t compute_block_slots(size_t slot_limit, size_t total_bytes) const {
+        // Keep Vulkan allocation count well below maxMemoryAllocationCount (4096) even on
+        // large VRAM GPUs, while sizing against VRAM-achievable slots (not the full model's
+        // logical expert count) so elastic blocks stay fine-grained (8 slots on 16-32 GiB GPUs).
+        size_t cap = slot_limit;
+        if (total_bytes > 0 && stride > 0) {
+            cap = std::min(cap, std::max<size_t>(1, size_t(total_bytes / stride)));
+        }
+        size_t count = std::max<size_t>(default_block_slots, (cap + 511) / 512);
+        if (stride > 0 && buft_max_size >= stride) {
+            count = std::min(count, std::max<size_t>(1, buft_max_size / stride));
+        } else {
+            count = 1;
+        }
+        return count;
+    }
+
+    void configure_elastic(bool global, size_t logical_max, size_t total_bytes) {
         elastic_active = elastic_requested && global && keep_across_requests;
         max_slots = logical_max;
         if (elastic_max_slots) { max_slots = std::min(max_slots, std::max(base_slots, elastic_max_slots)); }
-        // Keep Vulkan allocation count well below maxMemoryAllocationCount (4096) even on large VRAM GPUs.
-        block_slots = std::max<size_t>(default_block_slots, (max_slots + 511) / 512);
-        if (stride > 0 && buft_max_size >= stride) {
-            block_slots = std::min(block_slots, std::max<size_t>(1, buft_max_size / stride));
-        } else {
-            block_slots = 1;
-        }
+        block_slots = compute_block_slots(max_slots, total_bytes);
         if (!elastic_active) { return; }
         blocks.reserve((max_slots + block_slots - 1) / block_slots + 1);
         slot_locations.reserve(max_slots);
@@ -1223,6 +1247,97 @@ struct vk_tier {
             slot_locations.size(), blocks.size(), base_slots);
     }
 
+    // Requires lifecycle_mutex and quiescent table.
+    // Refills newly regrown empty VRAM slots after prefill directly from host RAM with the
+    // hottest un-seeded prompt/decode experts (marked as prompt seeds), preventing a decode-time
+    // burst of 1-hit empty-slot uploads and subsequent eviction churn on non-ReBAR Vulkan.
+    void refill_regrown_locked(size_t max_refill) {
+        if (!max_refill || !table || !ram_fetch || !table->count_decay || table->native_pinned()) { return; }
+        const auto start = clock_type::now();
+        struct refill_cand {
+            double heat = 0.0;
+            size_t layer_rank = 0;
+            int    layer = -1;
+            int    expert = -1;
+        };
+        std::vector<refill_cand> cands;
+        for (int id : table->pool_layers) {
+            if (is_homed(id) || id < 0 || size_t(id) >= table->layers.size()) { continue; }
+            const expert_format * fmt = format_of(id);
+            if (!fmt || !fmt->usable) { continue; }
+            const auto & l = table->layers[size_t(id)];
+            const uint64_t lag = table->step > l.observed ? table->step - l.observed : 0;
+            const uint64_t age = lag > 1 ? lag - 1 : 0;
+            const double factor = age ? std::exp2(-double(age) / table->half_life) : 1.0;
+            std::vector<std::pair<double, int>> layer_cands;
+            for (int e = 0; e < n_experts && size_t(e) < l.counts.size(); ++e) {
+                const double h = l.counts[size_t(e)] * factor;
+                if (!(h > 0.0)) { continue; }
+                if (table->holds(id, e)) { continue; }
+                if (ram_holds && !ram_holds(ram_holds_arg, id, e)) { continue; }
+                layer_cands.emplace_back(h, e);
+            }
+            if (layer_cands.empty()) { continue; }
+            std::sort(layer_cands.begin(), layer_cands.end(), [](const auto & a, const auto & b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            const size_t keep = std::min(layer_cands.size(), max_refill);
+            for (size_t r = 0; r < keep; ++r) {
+                cands.push_back({ layer_cands[r].first, r, id, layer_cands[r].second });
+            }
+        }
+        if (cands.empty()) { return; }
+        // Rank globally hottest un-seeded RAM experts first, breaking ties across layers via layer_rank
+        // so saturated prefill scores spread across layers instead of concentrating on early layers.
+        std::sort(cands.begin(), cands.end(), [](const refill_cand & a, const refill_cand & b) {
+            if (a.heat != b.heat) { return a.heat > b.heat; }
+            if (a.layer_rank != b.layer_rank) { return a.layer_rank < b.layer_rank; }
+            if (a.layer != b.layer) { return a.layer < b.layer; }
+            return a.expert < b.expert;
+        });
+        constexpr uint64_t max_refill_bytes = uint64_t(1024) << 20;
+        size_t refilled = 0;
+        uint64_t bytes_filled = 0;
+        for (const auto & c : cands) {
+            if (refilled >= max_refill || bytes_filled >= max_refill_bytes) { break; }
+            const expert_format * fmt = format_of(c.layer);
+            if (!fmt || !fmt->usable) { continue; }
+            const uint64_t xfer = uint64_t(moved_bytes(*fmt));
+            if (refilled > 0 && bytes_filled + xfer > max_refill_bytes) { break; }
+            ssd_vram_request req = {};
+            const void * data[3] = { nullptr, nullptr, nullptr };
+            if (!ram_fetch(ram_fetch_arg, c.layer, c.expert, &req, data)) { continue; }
+            if (req.layer != c.layer || req.expert != c.expert) { continue; }
+            bool roles_ok = true;
+            for (int r = 0; r < 3; ++r) {
+                if (req.role[r].bytes != fmt->payload[r] || ((fmt->payload[r] > 0) != (data[r] != nullptr))) {
+                    roles_ok = false;
+                    break;
+                }
+            }
+            if (!roles_ok) { continue; }
+            const int slot = table->reserve_unrequested(req, table->first_layer - 1, true);
+            if (slot < 0) { continue; }
+            try {
+                upload_roles(slot_locations.at(size_t(slot)), *fmt, data);
+            } catch (...) {
+                table->cancel_cold_prefill(size_t(slot), req);
+                throw;
+            }
+            table->publish_cold_prefill(size_t(slot), req);
+            for (int r = 0; r < 3; ++r) { seed_copies += fmt->payload[r] > 0 ? 1u : 0u; }
+            seed_bytes += xfer;
+            bytes_filled += xfer;
+            ++refilled;
+        }
+        if (refilled > 0) {
+            GGML_LOG_INFO("[ssd_vram_elastic] event=decode_refill generation=%llu added_slots=%zu "
+                "refilled=%zu bytes=%llu us=%.0f\n",
+                (unsigned long long) phase_generation, max_refill, refilled,
+                (unsigned long long) bytes_filled, micros(start));
+        }
+    }
+
     // Requires lifecycle_mutex.
     void grow_decode_locked(clock_type::time_point start = clock_type::now()) {
         if (!elastic_active || poisoned || !table) { return; }
@@ -1255,13 +1370,17 @@ struct vk_tier {
         owed = owed_hold = false;
         ++grow_events;
         decode_growth_done = true;
+        const size_t added = slot_locations.size() - before;
         GGML_LOG_INFO("[ssd_vram_elastic] event=decode_grow generation=%llu status=pass epoch=%llu token=%llu "
             "us=%.0f before_slots=%zu target_slots=%zu after_slots=%zu added_slots=%lld blocks=%zu "
             "free_before=%zu safety_mib=%zu\n",
             (unsigned long long) phase_generation, (unsigned long long) epoch, (unsigned long long) token,
             micros(start), before, target, slot_locations.size(),
-            (long long) slot_locations.size() - (long long) before,
+            (long long) added,
             blocks.size(), free_bytes, elastic_safety_mib);
+        if (added > 0 && phase_generation > 0 && !prefill_transient_phase && ram_fetch) {
+            refill_regrown_locked(added);
+        }
     }
 
     void watermark_tick() {
@@ -1700,12 +1819,7 @@ struct vk_tier {
         const size_t logical_max = active_priority.size() * size_t(n_experts);
         const bool global = configuration.global;
         // Pre-compute block_slots before initial_slots so automatic budget starts cleanly.
-        block_slots = std::max<size_t>(default_block_slots, (logical_max + 511) / 512);
-        if (stride > 0 && buft_max_size >= stride) {
-            block_slots = std::min(block_slots, std::max<size_t>(1, buft_max_size / stride));
-        } else {
-            block_slots = 1;
-        }
+        block_slots = compute_block_slots(logical_max, total);
         const size_t count = initial_slots(free_bytes, logical_max, global);
         if (!count) { throw std::runtime_error("Vulkan VRAM budget fits zero expert slots"); }
         base_slots = count;
@@ -1728,7 +1842,7 @@ struct vk_tier {
         }
         saved_heat.clear();
         saved_heat_step = 0;
-        configure_elastic(global, logical_max);
+        configure_elastic(global, logical_max, total);
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if (!allocate_base(auto_elastic)) {
@@ -4651,6 +4765,12 @@ void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) 
     t->ram_demote_arg = arg;
 }
 void policy_set_ram_demote_async(void *, ssd_vram_ram_demote_begin_fn, ssd_vram_ram_demote_end_fn, void *) {}
+void policy_set_ram_fetch(void * p, ssd_vram_ram_fetch_fn fetch, void * arg) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return; }
+    t->ram_fetch = fetch;
+    t->ram_fetch_arg = arg;
+}
 void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
@@ -4776,11 +4896,11 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    9, sizeof(ssd_vram_policy_api),
+    10, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
     policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,
-    policy_set_ram_demote_async,
+    policy_set_ram_demote_async, policy_set_ram_fetch,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,

@@ -3361,6 +3361,7 @@ void policy_set_ram_demote(void * p,ssd_vram_ram_demote_fn demote,void * arg){
 void policy_set_ram_demote_async(void * p,ssd_vram_ram_demote_begin_fn begin,ssd_vram_ram_demote_end_fn end,void * arg){
     auto * t=static_cast<tier *>(p);if(!t)return;
     t->ram_demote_begin=begin;t->ram_demote_end=end;t->ram_demote_async_arg=arg;}
+void policy_set_ram_fetch(void *,ssd_vram_ram_fetch_fn,void *){}
 void policy_set_homed_layers(void * p,const int32_t * layers,int count){
     auto * t=static_cast<tier *>(p);if(!t)return;
     try{t->set_homed_layers(layers,count);}catch(const std::exception & x){
@@ -3439,10 +3440,10 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
 }
 } // namespace
 extern "C" const ssd_vram_policy_api * ssd_vram_policy_get_api(){
-    static const ssd_vram_policy_api api={9,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
+    static const ssd_vram_policy_api api={10,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
         policy_set_host_floor,policy_reclaim_host,policy_host_bytes,policy_set_thread_cpus,policy_set_ram_holds,
         policy_set_homed_layers,policy_device_bytes,policy_release_storage,policy_set_ram_demote,
-        policy_set_ram_demote_async};return &api;
+        policy_set_ram_demote_async,policy_set_ram_fetch};return &api;
 }
 extern "C" const ssd_vram_host_api * ssd_vram_host_get_api(){
     static const ssd_vram_host_api api={3,sizeof(ssd_vram_host_api),host_available,host_launch,host_costs,

@@ -223,12 +223,12 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 9 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 10 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
                     !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
                     !policy_api->device_bytes || !policy_api->release_storage || !policy_api->set_ram_demote ||
-                    !policy_api->set_ram_demote_async) {
+                    !policy_api->set_ram_demote_async || !policy_api->set_ram_fetch) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -252,6 +252,7 @@ struct sink_vram {
         if (context && policy_api) {
             policy_api->set_ram_demote(context, nullptr, nullptr);
             policy_api->set_ram_demote_async(context, nullptr, nullptr, nullptr);
+            policy_api->set_ram_fetch(context, nullptr, nullptr);
         }
         if (context) { api->destroy(context); }
         if (deferred_upload) { GGML_LOG_INFO("[ssd_vram_deferred_sink] queued=%llu collected=%llu aborted=%llu stale_leases=%llu\n",
@@ -602,6 +603,13 @@ struct sink_vram {
             },
             [](void * p, uint64_t token, int ok) {
                 static_cast<sink_vram *>(p)->handle_ram_demote_end(token, ok);
+            }, this);
+        policy_api->set_ram_fetch(context,
+            [](void * p, int32_t layer, int32_t expert, ssd_vram_request * req_out, const void * data_out[3]) -> int {
+                auto * self = static_cast<sink_vram *>(p);
+                if (!self || !self->demote_cache || !req_out || !data_out) { return 0; }
+                return self->demote_cache->fetch_retained(
+                    layer, expert, self->payload_align_zero, *req_out, data_out) ? 1 : 0;
             }, this);
     }
     void commit_pending_swap(sink_cache & cache, int ram_slot) {

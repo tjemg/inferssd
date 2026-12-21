@@ -32,6 +32,9 @@ struct vk_oom_reclaimer_suppress {
 int vk_backend_device_index(ggml_backend_t backend);
 ggml_backend_dev_t vk_device_from_index(int index);
 bool vk_device_is_rebar(int index);
+// Queries free/total bytes for the primary discrete DEVICE_LOCAL heap used by device buffers
+// (excluding secondary small BAR heaps on non-ReBAR GPUs). Returns false when unavailable or UMA.
+bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes);
 
 struct vk_prefill_scatter_item {
     size_t   down_offset;

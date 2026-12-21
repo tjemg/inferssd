@@ -1760,6 +1760,60 @@ struct expert_cache {
         }
         return false;
     }
+    // Borrows host payload pointers for a valid, resident, idle RAM-cached expert on a quiescent
+    // phase boundary (e.g. post-prefill VRAM regrowth refill). Returns false if not resident.
+    bool fetch_retained(int32_t layer_id, int32_t expert, bool payload_align_zero,
+            ssd_vram_request & req_out, const void * data_out[3]) const {
+        if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end() || found->homed) { return false; }
+        const size_t layer_index = size_t(found - layers.begin());
+        auto populate = [&](size_t idx) -> bool {
+            const auto & e = entries[idx];
+            ssd_vram_request req = {};
+            req.layer = layer_id;
+            req.expert = e.id;
+            req.weight = 1.0f;
+            const void * ptrs[3] = { nullptr, nullptr, nullptr };
+            for (int r = 0; r < 3; ++r) {
+                const source_key & sk = e.source[r];
+                req.role[r] = { sk.device, sk.inode, sk.size, sk.offset, sk.bytes,
+                                sk.mtime_s, sk.mtime_ns, sk.ctime_s, sk.ctime_ns, sk.inode_hi };
+                if (sk.bytes == 0) {
+                    if (found->role_bytes[r] != 0) { return false; }
+                    continue;
+                }
+                if (sk.bytes > found->role_bytes[r]) { return false; }
+                const ssd_expert_read rd = ssd_expert_read_of(sk.offset, sk.bytes);
+                const uint64_t off = payload_align_zero ? uint64_t(0) : rd.data_offset;
+                if (off > found->role_bytes[r] - sk.bytes) { return false; }
+                ptrs[r] = data(int(idx), r) + size_t(off);
+            }
+            if (req.role[0].bytes == 0 || req.role[2].bytes == 0) { return false; }
+            req_out = req;
+            for (int r = 0; r < 3; ++r) { data_out[r] = ptrs[r]; }
+            return true;
+        };
+        if (!active && prefill_read) {
+            for (const size_t i : lent) {
+                if (i >= entries.size()) { continue; }
+                const auto & e = entries[i];
+                if (e.valid && e.resident && !e.reserved && !e.inflight &&
+                        e.layer_index == layer_index && e.id == expert) {
+                    return populate(i);
+                }
+            }
+        }
+        const size_t end = std::min(found->begin + found->count, entries.size());
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (e.enabled && e.valid && e.resident && !e.reserved && !e.inflight &&
+                    e.layer_index == layer_index && e.id == expert) {
+                return populate(i);
+            }
+        }
+        return false;
+    }
     // Rescues an evicted VRAM-only victim directly into an already-resident, idle empty or redundant VRAM-backup slot
     // of victim.layer (never evicting a unique RAM-only expert). copy_d2h(up, gate, down) must synchronously complete
     // the D2H transfer and return true before this method publishes the RAM entry; on failure the slot is left empty

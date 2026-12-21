@@ -1376,10 +1376,24 @@ int main() {
             // Transition to decode to grow the elastic tier down to safety_mib with reclaimer disarmed.
             if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) { fail(err); }
 
+            ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+            auto get_headroom = vk_reg
+                ? reinterpret_cast<ggml_backend_dev_get_admission_headroom_fn>(
+                      ggml_backend_reg_get_proc_address(vk_reg, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME))
+                : nullptr;
+            auto query_heap_free = [&]() -> size_t {
+                size_t free_b = 0, overage_b = 0;
+                if (get_headroom && get_headroom(device, &free_b, &overage_b)) {
+                    return free_b;
+                }
+                size_t total_b = 0;
+                ggml_backend_dev_memory(device, &free_b, &total_b);
+                return free_b;
+            };
+
             int slots_before = 0;
             if (provider->elastic->preload_slots(rtier, &slots_before, err, sizeof(err))) { fail(err); }
-            size_t free_after_grow = 0, total_after_grow = 0;
-            ggml_backend_dev_memory(device, &free_after_grow, &total_after_grow);
+            const size_t free_after_grow = query_heap_free();
 
             // Exceed free_after_grow by 512 MiB (> 1 elastic block of ~408 MiB) so reclaiming
             // frees at least 2 blocks and subsequent decode regrowth stays well above safety_mib.
@@ -1432,12 +1446,15 @@ int main() {
             }
 
             // 11d: Sub-free allocation violating prefill headroom (Issue #804):
-            // Runs even when buft_max (suballocation_block_size, e.g. 1 GiB on Windows AMD)
-            // is smaller than probe_bytes above. An allocation smaller than live free VRAM
-            // that would drain free VRAM below max(low_mib, margin_mib) = 512 MiB must
-            // proactively reclaim elastic blocks while armed and preserve headroom on disarm.
-            size_t free_before_sub = 0, total_before_sub = 0;
-            ggml_backend_dev_memory(device, &free_before_sub, &total_before_sub);
+            // Sizes the probe directly against the selected DEVICE_LOCAL heap so the allocation
+            // has zero raw deficit on that heap (excluding any secondary BAR aperture) yet would
+            // drain it below max(low_mib, margin_mib) = 512 MiB unless elastic blocks are reclaimed.
+            const size_t low = rec_opts.low_mib << 20;
+            const size_t margin = rec_opts.margin_mib << 20;
+            uint64_t slot_bytes = 0;
+            for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
+
+            const size_t free_before_sub = query_heap_free();
             int slots_before_sub = 0;
             if (provider->elastic->preload_slots(rtier, &slots_before_sub, err, sizeof(err))) {
                 provider->api->destroy(rtier);
@@ -1446,7 +1463,7 @@ int main() {
             if (slots_before_sub > 32 && free_before_sub > (192ull << 20)) {
                 const size_t raw_sub = ((free_before_sub - (64ull << 20)) / (1ull << 20)) * (1ull << 20);
                 const size_t sub_bytes = std::min(buft_max, raw_sub);
-                if (sub_bytes > 0 && free_before_sub - sub_bytes < (512ull << 20)) {
+                if (sub_bytes > 0 && sub_bytes < free_before_sub && free_before_sub - sub_bytes < margin) {
                     if (provider->api->begin(rtier, 2, 0, 0, err, sizeof(err))) {
                         provider->api->destroy(rtier);
                         fail(err);
@@ -1462,8 +1479,7 @@ int main() {
                         provider->api->destroy(rtier);
                         fail(err);
                     }
-                    size_t free_after_sub = 0, total_after_sub = 0;
-                    ggml_backend_dev_memory(device, &free_after_sub, &total_after_sub);
+                    const size_t free_after_sub = query_heap_free();
                     if (!(slots_after_sub < slots_before_sub)) {
                         ggml_backend_buffer_free(sub_buf);
                         provider->api->destroy(rtier);
@@ -1474,12 +1490,19 @@ int main() {
                         provider->api->destroy(rtier);
                         fail(err);
                     }
-                    size_t free_after_disarm = 0, total_after_disarm = 0;
-                    ggml_backend_dev_memory(device, &free_after_disarm, &total_after_disarm);
-                    if (free_after_disarm < (256ull << 20)) {
+                    int slots_after_disarm = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_disarm, err, sizeof(err))) {
                         ggml_backend_buffer_free(sub_buf);
                         provider->api->destroy(rtier);
-                        fail("Vulkan prefill_headroom left free VRAM below 256 MiB after phase_complete(false)");
+                        fail(err);
+                    }
+                    const size_t free_after_disarm = query_heap_free();
+                    const size_t expected_reclaim = margin - (free_before_sub - sub_bytes);
+                    if (slots_after_disarm >= slots_before_sub ||
+                        uint64_t(slots_before_sub - slots_after_disarm) * slot_bytes < expected_reclaim) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail("Vulkan proactive headroom reclaim did not restore fixture 512 MiB target");
                     }
                     ggml_backend_buffer_free(sub_buf);
                     if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
@@ -1489,7 +1512,7 @@ int main() {
                     std::printf("  PASS proactive_headroom_reclaim (sub=%.0f MiB, free %.0f -> %.0f -> %.0f MiB, slots %d -> %d)\n",
                         sub_bytes / 1048576.0, free_before_sub / 1048576.0,
                         free_after_sub / 1048576.0, free_after_disarm / 1048576.0,
-                        slots_before_sub, slots_after_sub);
+                        slots_before_sub, slots_after_disarm);
                 }
             }
 
@@ -1498,31 +1521,90 @@ int main() {
             // the low watermark so checking just that watermark cannot pass.
             if (provider->api->begin(rtier, 3, 0, 0, err, sizeof(err)) ||
                 provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
-            const size_t low = rec_opts.low_mib << 20;
-            const size_t margin = rec_opts.margin_mib << 20;
             const size_t target = (low + margin) / 2;
-            size_t available = 0;
-            ggml_backend_dev_memory(device, &available, &total_vram);
+            const size_t available = query_heap_free();
             int before = 0, after = 0;
             if (provider->elastic->preload_slots(rtier, &before, err, sizeof(err))) { fail(err); }
+            if (before > 32 && available < margin) {
+                provider->api->destroy(rtier);
+                fail("Vulkan prefill phase_complete(false) left selected heap below 512 MiB margin");
+            }
             if (before > 32 && available >= margin && available - target <= buft_max) {
                 ggml_backend_buffer_t scratch = ggml_backend_buft_alloc_buffer(dev_buft, available - target);
                 if (!scratch) { fail("Vulkan inter-layer scratch allocation failed"); }
-                size_t pressured = 0, restored = 0;
-                ggml_backend_dev_memory(device, &pressured, &total_vram);
+                const size_t pressured = query_heap_free();
                 if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err)) ||
                     provider->elastic->preload_slots(rtier, &after, err, sizeof(err))) { fail(err); }
-                ggml_backend_dev_memory(device, &restored, &total_vram);
+                const size_t restored = query_heap_free();
                 ggml_backend_buffer_free(scratch);
                 if (pressured > low && pressured < margin) {
                     // Heap telemetry can lag vkFreeMemory. Count the uniform expert bytes returned.
-                    uint64_t slot_bytes = 0;
-                    for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
                     if (after >= before || uint64_t(before - after) * slot_bytes < margin - pressured) {
                         fail("Vulkan layer boundary did not restore prefill headroom");
                     }
                     std::printf("  PASS inter_layer_headroom (free %.0f -> %.0f MiB, slots %d -> %d)\n",
                         pressured / 1048576.0, restored / 1048576.0, before, after);
+                }
+
+                // 11f: Post-prefill decode regrowth refills newly regrown empty slots directly
+                // from host RAM (via set_ram_fetch) with hot un-seeded prompt experts.
+                if (provider->policy && provider->policy->set_ram_fetch && after / 16 < 255) {
+                    const size_t r0 = big_layout.formats.front().role[0].bytes;
+                    const size_t r1 = big_layout.formats.front().role[1].bytes;
+                    const size_t r2 = big_layout.formats.front().role[2].bytes;
+                    std::vector<ssd_vram_request> reqs(256);
+                    std::vector<int32_t> routes(256, 64);
+                    std::vector<int> prefill_slots(256, -1);
+                    for (int e = 0; e < 256; ++e) {
+                        reqs[size_t(e)] = make_request(0, e, 1.0f, r0, r1, r2);
+                    }
+                    if (provider->prefill->seed_routes(rtier, routes.data(), 256, err, sizeof(err)) ||
+                        provider->prefill->prepare(rtier, reqs.data(), 256, prefill_slots.data(), err, sizeof(err))) {
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    // Cancel any prefill residency lease before completing the phase to decode.
+                    (void) provider->prefill->cancel(rtier, err, sizeof(err));
+
+                    struct refill_fixture {
+                        int32_t target_expert = 255;
+                        ssd_vram_request req = {};
+                        std::vector<uint8_t> role_buf;
+                        int fetches = 0;
+                    } rf;
+                    rf.req = reqs[size_t(rf.target_expert)];
+                    rf.role_buf.assign(std::max({ r0, r1, r2 }), uint8_t(0x2a));
+                    provider->policy->set_ram_holds(rtier, [](void * arg, int32_t layer, int32_t expert) -> int {
+                        const auto * f = static_cast<const refill_fixture *>(arg);
+                        return (layer == 0 && expert == f->target_expert) ? 1 : 0;
+                    }, &rf);
+                    provider->policy->set_ram_fetch(rtier, [](void * arg, int32_t layer, int32_t expert,
+                            ssd_vram_request * req_out, const void * data_out[3]) -> int {
+                        auto * f = static_cast<refill_fixture *>(arg);
+                        if (layer != 0 || expert != f->target_expert || !req_out || !data_out) { return 0; }
+                        *req_out = f->req;
+                        data_out[0] = f->role_buf.data();
+                        data_out[1] = f->role_buf.data();
+                        data_out[2] = f->role_buf.data();
+                        ++f->fetches;
+                        return 1;
+                    }, &rf);
+                    if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                        provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                        provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    uint8_t is_held = 0;
+                    provider->residency->held(rtier, 0, &rf.target_expert, 1, &is_held);
+                    provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                    provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                    if (rf.fetches != 1 || !is_held) {
+                        provider->api->destroy(rtier);
+                        fail("post-prefill decode regrowth did not refill hot RAM expert into regrown slot");
+                    }
+                    std::printf("  PASS decode_regrowth_ram_refill (expert=%d, fetches=%d)\n",
+                        rf.target_expert, rf.fetches);
                 }
             }
             provider->api->destroy(rtier);

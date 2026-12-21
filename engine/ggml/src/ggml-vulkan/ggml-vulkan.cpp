@@ -3139,11 +3139,48 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+static std::vector<vk::MemoryPropertyFlags> ggml_vk_device_memory_flags(const vk_device& device);
+
+static uint32_t ggml_vk_select_primary_device_local_heap(
+        const vk_device & device,
+        const vk::PhysicalDeviceMemoryProperties & mem_props) {
+    if (!device || device->uma) {
+        return UINT32_MAX;
+    }
+    vk::MemoryRequirements any_req = {};
+    any_req.memoryTypeBits = UINT32_MAX;
+    for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
+        if (!(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+            continue;
+        }
+        const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &any_req, flags);
+        if (mtypes.empty()) {
+            continue;
+        }
+        uint32_t best_heap = UINT32_MAX;
+        vk::DeviceSize best_size = 0;
+        for (uint32_t mt : mtypes) {
+            const uint32_t h = mem_props.memoryTypes[mt].heapIndex;
+            if (h < mem_props.memoryHeapCount &&
+                (mem_props.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
+                (best_heap == UINT32_MAX || mem_props.memoryHeaps[h].size > best_size)) {
+                best_heap = h;
+                best_size = mem_props.memoryHeaps[h].size;
+            }
+        }
+        if (best_heap != UINT32_MAX) {
+            return best_heap;
+        }
+    }
+    return UINT32_MAX;
+}
+
 static bool ggml_vk_device_local_heap_budget(
         const vk_device & device,
         uint32_t heap_idx,
         uint64_t * budget_bytes,
-        uint64_t * usage_bytes) {
+        uint64_t * usage_bytes,
+        bool * is_primary_heap = nullptr) {
     if (!device || device->uma ||
         device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[device->idx]) {
@@ -3166,6 +3203,10 @@ static bool ggml_vk_device_local_heap_budget(
 
     *budget_bytes = budget_props.heapBudget[heap_idx];
     *usage_bytes  = budget_props.heapUsage[heap_idx];
+    if (is_primary_heap) {
+        const uint32_t primary_heap = ggml_vk_select_primary_device_local_heap(device, mem_props.memoryProperties);
+        *is_primary_heap = (primary_heap == UINT32_MAX || heap_idx == primary_heap);
+    }
     return true;
 }
 
@@ -3194,19 +3235,27 @@ static bool ggml_vk_admit_device_local_alloc(
     }
     uint64_t budget_bytes = 0;
     uint64_t usage_bytes  = 0;
-    if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
+    bool is_primary_heap  = true;
+    if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes, &is_primary_heap)) {
         return true;
     }
-    if (device_lock) {
-        device_lock->unlock();
-    }
-    const size_t headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
-    if (device_lock) {
-        device_lock->lock();
+    // Elastic VRAM blocks live on the primary DEVICE_LOCAL heap; freeing them cannot
+    // reclaim space on secondary small BAR heaps (e.g. 256 MiB host-visible aperture).
+    size_t headroom_bytes = 0;
+    if (is_primary_heap) {
+        if (device_lock) {
+            device_lock->unlock();
+        }
+        headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
+        if (device_lock) {
+            device_lock->lock();
+        }
     }
     size_t strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
-    size_t reclaim_deficit = ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes);
-    if (reclaim_deficit == 0) {
+    size_t reclaim_deficit = is_primary_heap
+        ? ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes)
+        : 0;
+    if (reclaim_deficit == 0 && strict_deficit == 0) {
         return true;
     }
 
@@ -19462,17 +19511,8 @@ static bool ggml_backend_vk_dev_get_admission_headroom(
         !vk_instance.device_supports_membudget[device->idx]) {
         return false;
     }
-    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
-    vk::MemoryRequirements any_req = {};
-    any_req.memoryTypeBits = UINT32_MAX;
-    uint32_t heap_idx = UINT32_MAX;
-    for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
-        const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &any_req, flags);
-        if (!mtypes.empty()) {
-            heap_idx = mem_props.memoryTypes[mtypes.front()].heapIndex;
-            break;
-        }
-    }
+    const vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+    const uint32_t heap_idx = ggml_vk_select_primary_device_local_heap(device, mem_props);
     uint64_t budget_bytes = 0;
     uint64_t usage_bytes  = 0;
     if (heap_idx == UINT32_MAX || !ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
@@ -19519,6 +19559,44 @@ bool vk_device_is_rebar(int index) {
         return false;
     }
     return ggml_vk_get_device(static_cast<size_t>(index))->rebar;
+}
+
+bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes) {
+    if (!free_bytes || !total_bytes || index < 0 || index >= ggml_backend_vk_get_device_count()) {
+        return false;
+    }
+    *free_bytes  = 0;
+    *total_bytes = 0;
+    const vk_device device = ggml_vk_get_device(static_cast<size_t>(index));
+    if (!device || device->uma ||
+        device->idx >= vk_instance.device_supports_membudget.size() ||
+        !vk_instance.device_supports_membudget[device->idx]) {
+        return false;
+    }
+
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget_props;
+    vk::PhysicalDeviceMemoryProperties2 mem_props = {};
+    mem_props.pNext = &budget_props;
+    device->physical_device.getMemoryProperties2(&mem_props);
+
+    const uint32_t heap_idx = ggml_vk_select_primary_device_local_heap(device, mem_props.memoryProperties);
+    if (heap_idx == UINT32_MAX ||
+        heap_idx >= mem_props.memoryProperties.memoryHeapCount ||
+        heap_idx >= budget_props.heapUsage.size()) {
+        return false;
+    }
+    const vk::MemoryHeap & heap = mem_props.memoryProperties.memoryHeaps[heap_idx];
+    if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || budget_props.heapBudget[heap_idx] == 0) {
+        return false;
+    }
+
+    const uint64_t budget = budget_props.heapBudget[heap_idx];
+    const uint64_t usage  = budget_props.heapUsage[heap_idx];
+    *total_bytes = static_cast<size_t>(std::min<uint64_t>(heap.size, SIZE_MAX));
+    *free_bytes  = budget > usage
+        ? static_cast<size_t>(std::min<uint64_t>(budget - usage, SIZE_MAX))
+        : 0;
+    return true;
 }
 
 bool vk_prefill_zero_async(ggml_backend_t backend, ggml_backend_buffer_t buf, size_t offset, size_t size) {
