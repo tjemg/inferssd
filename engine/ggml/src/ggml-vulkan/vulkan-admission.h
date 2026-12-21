@@ -46,6 +46,41 @@ namespace ssd { namespace gpu {
     return vk_heap_budget_deficit(heap_budget, heap_usage, target);
 }
 
+// Maximum byte budget for synchronous post-prefill RAM-to-VRAM refill of newly regrown
+// elastic slots: bounded strictly by the headroom margin preserved during prefill and the
+// actual bytes displaced and regrown in the phase (`min(headroom_bytes, shrunk_bytes, added_bytes)`),
+// with zero fixed byte or time magic constants. Enforced strictly on every transfer including
+// the first (transfers exceeding this budget are skipped).
+[[nodiscard]] inline uint64_t vk_refill_bytes_budget(
+        size_t   headroom_bytes,
+        uint64_t shrunk_bytes,
+        uint64_t added_bytes) noexcept {
+    return std::min<uint64_t>(uint64_t(headroom_bytes), std::min(shrunk_bytes, added_bytes));
+}
+
+// Returns true iff an un-seeded RAM-cached expert's expected decode reuse savings over
+// one decay half-life horizon cover its measured synchronous H2D copy cost.
+// `unseeded_heat` is stored by finish_prefill_heat() as min(max_prefill_unseeded_heat, 0.5 * rel),
+// so relative routing rate is `rel = 2.0 * unseeded_heat`.
+[[nodiscard]] inline bool vk_refill_expected_savings_cover_copy(
+        double unseeded_heat,
+        double active_per_token,
+        int    n_experts,
+        double half_life,
+        double ram_saving_us,
+        double copy_us) noexcept {
+    if (!(unseeded_heat > 0.0) || !(active_per_token > 0.0) || n_experts <= 0 ||
+            !(half_life > 0.0) || !(ram_saving_us > 0.0)) {
+        return false;
+    }
+    if (!(copy_us > 0.0)) {
+        return true;
+    }
+    const double rel = 2.0 * unseeded_heat;
+    const double expected_hits = rel * (active_per_token / double(n_experts)) * half_life;
+    return expected_hits * ram_saving_us >= copy_us;
+}
+
 // Request size passed to the Vulkan OOM reclaimer callback.
 // The callback deducts live free bytes (clamped at 0) and adds its low watermark:
 // - when usage <= budget, pass need_bytes directly so live free space is not subtracted twice;
