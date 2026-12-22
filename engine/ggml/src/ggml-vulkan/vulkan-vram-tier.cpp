@@ -190,7 +190,7 @@ struct vk_tier {
     uint64_t phase_generation = 0, grow_events = 0, proactive_blocks = 0, reactive_blocks = 0;
     uint64_t base_blocks_reclaimed = 0, compaction_moves = 0;
     uint64_t phase_reactive_start = 0, phase_base_reclaimed_start = 0, phase_reclaim_requests = 0;
-    size_t   phase_slots_before = 0, phase_free_before = 0;
+    size_t   phase_slots_before = 0, phase_free_before = 0, prompt_slots_before = 0;
 
     bool   watermark = true;
     size_t watermark_low_mib = 64, watermark_high_mib = 192;
@@ -653,9 +653,11 @@ struct vk_tier {
 
     void report(const char * reason) {
         ssd_vram_host_costs c = {};
+        double dem_us = 0.0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             costs2(c);
+            dem_us = demote_us_per_expert;
         }
         GGML_LOG_INFO("[ssd_vk_vram] reason=%s device=%d rebar=%d slots=%zu blocks=%zu capacity_bytes=%llu "
             "hits=%llu cpu_requests=%llu uploads=%llu upload_bytes=%llu upload_us=%.0f compute_us=%.0f "
@@ -676,7 +678,7 @@ struct vk_tier {
             prefill_d2h_us_total / 1e3, prefill_cpu_add_us_total / 1e3, prefill_out_add_us_total / 1e3,
             (unsigned long long) decode_empty_fills, (unsigned long long) decode_regrown_fills,
             (unsigned long long) decode_replacement_uploads, (unsigned long long) decode_repeat_uploads,
-            demote_us_per_expert);
+            dem_us);
     }
 
     // ---- Layout declaration & op support check ----
@@ -1094,6 +1096,7 @@ struct vk_tier {
         elastic_active = false;
         decode_growth_done = false;
         base_slots = max_slots = 0;
+        prompt_slots_before = 0;
         slot_locations.clear();
         slot_is_regrown.clear();
         capacity_bytes = 0;
@@ -1237,7 +1240,7 @@ struct vk_tier {
         return true;
     }
 
-    void prepare_prefill_reclaim() {
+    void prepare_prefill_reclaim(bool new_prompt) {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if (!elastic_active) { return; }
         if (poisoned) { throw std::runtime_error("elastic Vulkan VRAM tier is poisoned"); }
@@ -1247,6 +1250,9 @@ struct vk_tier {
         size_t total = 0;
         mem_info(&phase_free_before, &total);
         phase_slots_before = slot_locations.size();
+        if (new_prompt || prompt_slots_before == 0) {
+            prompt_slots_before = slot_locations.size();
+        }
         phase_reactive_start = reactive_blocks;
         phase_base_reclaimed_start = base_blocks_reclaimed;
         phase_reclaim_requests = 0;
@@ -1309,11 +1315,15 @@ struct vk_tier {
             micros(start), before, target, slot_locations.size(),
             (long long) added,
             blocks.size(), free_bytes, elastic_safety_mib);
-        if (added > 0 && phase_generation > 0 && !prefill_transient_phase) {
-            for (size_t s = before; s < slot_is_regrown.size(); ++s) { slot_is_regrown[s] = 1; }
-            if (phase_slots_before > before) {
-                table->mark_regrown(before, added);
+        const size_t restored = (phase_generation > 0 && !prefill_transient_phase && prompt_slots_before > before)
+            ? std::min(added, prompt_slots_before - before)
+            : 0;
+        if (!prefill_transient_phase) { prompt_slots_before = 0; }
+        if (restored > 0) {
+            for (size_t s = before; s < before + restored && s < slot_is_regrown.size(); ++s) {
+                slot_is_regrown[s] = 1;
             }
+            table->mark_regrown(before, restored);
         }
     }
 
@@ -3662,6 +3672,7 @@ struct vk_tier {
             elastic_active = false;
             decode_growth_done = false;
             base_slots = max_slots = 0;
+            prompt_slots_before = 0;
             slot_locations.clear();
             slot_is_regrown.clear();
             prepare_admission_kind.clear();
@@ -3728,7 +3739,7 @@ struct vk_tier {
                     grow_decode_locked();
                 }
                 settle_free = SIZE_MAX;
-                if (elastic_active) { prepare_prefill_reclaim(); }
+                if (elastic_active) { prepare_prefill_reclaim(new_prompt); }
                 return;
             }
             report("phase_release");
