@@ -159,7 +159,8 @@ const ssd::gpu::provider_v1 * serving_provider() {
         [](void *) { return uint64_t(0); }, [](void *) { return 0; },
         [](void *, ssd_vram_ram_demote_fn, void *) {},
         [](void *, ssd_vram_ram_demote_begin_fn, ssd_vram_ram_demote_end_fn, void *) {},
-        [](void *, ssd_vram_ram_fetch_fn, void *) {} };
+        [](void *, ssd_vram_ram_fetch_fn, void *) {},
+        [](void *, double, double, double, double) {} };
     static const ssd::gpu::settings_api settings = {};
     static const ssd::gpu::testing::api testing = { 3, sizeof(ssd::gpu::testing::api),
         [](uint64_t, const ssd::gpu::testing::tier_options *, char *, size_t) noexcept -> void * {

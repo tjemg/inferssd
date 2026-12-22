@@ -4873,6 +4873,28 @@ bool test_vulkan_admission_and_vmm_rounding(
         const bool rej_neg  = ssd::gpu::vk_refill_expected_savings_cover_copy(2.5,  8.0, 256, 64.0, -50.0, 1700.0);
         ok = require(!rej_cost && ok_cost && !rej_zero && !rej_neg,
                      "10k-reclaim: vk_refill_expected_savings_cover_copy enforces reuse savings vs copy cost") && ok;
+        // 2d. First-prompt prefill-calibrated vs decode-calibrated expected miss savings:
+        //   - Unpriced first prompt (no decode costs, no prefill costs) -> 0 (skips speculative refill).
+        //   - RAM-constrained first prompt (p_evict=0.63, pf_ram=490, pf_drive=2300) -> 1939 us/hit;
+        //     against warmed DMA copy 1620 us, rel=1.25 (heat=0.625, 1.25 hits) is profitable.
+        //   - RAM-rich ReBAR first prompt (p_evict=0.02, pf_ram=300, pf_drive=1800) -> 336 us/hit;
+        //     against first-touch ReBAR copy 5500 us, even capped rel=5.0 (heat=2.5) is rejected.
+        //   - Once decode costs exist, decode ram_save + p_evict * max(0, drv - ram) governs; with
+        //     p_evict=0, large decode_drive_us does not inflate RAM-retained refill savings.
+        const double unpriced_s = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        const double win_p1_s   = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 490.0, 2300.0, 0.63);
+        const double lin_p1_s   = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 300.0, 1800.0, 0.02);
+        const double dec_zero_p = ssd::gpu::vk_refill_expected_miss_saving_us(true, 600.0, 3600.0, 150.0, 0.0, 0.0, 0.0);
+        const double dec_ev_p   = ssd::gpu::vk_refill_expected_miss_saving_us(true, 600.0, 3600.0, 150.0, 0.0, 0.0, 0.5);
+        const bool win_admit    = ssd::gpu::vk_refill_expected_savings_cover_copy(0.625, 6.0, 384, 64.0, win_p1_s, 1620.0);
+        const bool lin_reject   = ssd::gpu::vk_refill_expected_savings_cover_copy(2.5,   6.0, 384, 64.0, lin_p1_s, 5500.0);
+        ok = require(unpriced_s == 0.0 &&
+                     std::abs(win_p1_s - 1939.0) < 1e-6 &&
+                     std::abs(lin_p1_s - 336.0) < 1e-6 &&
+                     std::abs(dec_zero_p - 450.0) < 1e-6 &&
+                     std::abs(dec_ev_p - 1950.0) < 1e-6 &&
+                     win_admit && !lin_reject,
+                     "10k-reclaim: vk_refill_expected_miss_saving_us prices prefill/decode RAM+SSD exposure") && ok;
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):

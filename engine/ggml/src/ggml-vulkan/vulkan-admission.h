@@ -4,6 +4,7 @@
 #include "../ggml-ssd/gpu/vram-tier-api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -56,6 +57,46 @@ namespace ssd { namespace gpu {
         uint64_t shrunk_bytes,
         uint64_t added_bytes) noexcept {
     return std::min<uint64_t>(uint64_t(headroom_bytes), std::min(shrunk_bytes, added_bytes));
+}
+
+// Expected per-decode-hit miss saving (microseconds) for an un-seeded expert currently
+// retained in host RAM when deciding whether synchronous post-prefill refill pays for
+// its measured fresh-block copy cost:
+//   - Once decode costs are measured (`have_decode_costs`), combine decode RAM compute saving
+//     `max(0, decode_ram_us - decode_resident_us)` with expected SSD-eviction exposure
+//     `ram_evict_prob * max(0, decode_drive_us - decode_ram_us)` (falling back to
+//     `prefill_drive_read_us` when decode has not yet seen a drive miss).
+//   - Before decode costs exist (first prompt), combine prefill-calibrated single-token
+//     compute saving `prefill_ram_saving_us` with `ram_evict_prob * prefill_drive_read_us`.
+// Returns 0 when neither path has positive observed savings so unpriced transitions skip refill.
+[[nodiscard]] inline double vk_refill_expected_miss_saving_us(
+        bool   have_decode_costs,
+        double decode_ram_us,
+        double decode_drive_us,
+        double decode_resident_us,
+        double prefill_ram_saving_us,
+        double prefill_drive_read_us,
+        double ram_evict_prob) noexcept {
+    const double p_evict = std::clamp(
+        std::isfinite(ram_evict_prob) ? ram_evict_prob : 0.0, 0.0, 1.0);
+    const double pf_drive = (std::isfinite(prefill_drive_read_us) && prefill_drive_read_us > 0.0)
+        ? prefill_drive_read_us
+        : 0.0;
+    if (have_decode_costs) {
+        const double ram_save = std::max(0.0, decode_ram_us - decode_resident_us);
+        const double drv_extra = (std::isfinite(decode_drive_us) && decode_drive_us > 0.0)
+            ? std::max(0.0, decode_drive_us - decode_ram_us)
+            : pf_drive;
+        return ram_save + p_evict * drv_extra;
+    }
+    const double pf_ram = (std::isfinite(prefill_ram_saving_us) && prefill_ram_saving_us > 0.0)
+        ? prefill_ram_saving_us
+        : 0.0;
+    const double ssd_term = p_evict * pf_drive;
+    if (!(pf_ram > 0.0) && !(ssd_term > 0.0)) {
+        return 0.0;
+    }
+    return pf_ram + ssd_term;
 }
 
 // Returns true iff an un-seeded RAM-cached expert's expected decode reuse savings over

@@ -228,7 +228,8 @@ struct sink_vram {
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
                     !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
                     !policy_api->device_bytes || !policy_api->release_storage || !policy_api->set_ram_demote ||
-                    !policy_api->set_ram_demote_async || !policy_api->set_ram_fetch) {
+                    !policy_api->set_ram_demote_async || !policy_api->set_ram_fetch ||
+                    !policy_api->set_prefill_refill_cost) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -365,6 +366,11 @@ struct sink_vram {
         char error[512] = {};
         check(elastic->preload(context, &r, data[0], data[1], data[2], &copied, error, sizeof(error)), error);
         return copied != 0;
+    }
+    void set_prefill_refill_cost(double ram_saving_us, double drive_us_per_mb, double drive_fixed_us,
+            double ram_evict_prob) {
+        if (!context || !policy_api) { return; }
+        policy_api->set_prefill_refill_cost(context, ram_saving_us, drive_us_per_mb, drive_fixed_us, ram_evict_prob);
     }
     void phase_complete(bool decode) {
         if (decode) { prefill_open = false; } // the tier leaves prefill: scratch released, arena grown
