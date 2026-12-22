@@ -13,7 +13,8 @@
 static constexpr int     GGML_CUDA_MOE_REDUCE_MAX_EXPERTS = 64;
 static constexpr int     GGML_CUDA_MOE_REDUCE_MAX_NODES   = 132;
 static constexpr int64_t GGML_CUDA_MMVQ_MAX_BATCH         = 8;
-static constexpr int64_t GGML_CUDA_MOE_REDUCE_MAX_BATCH   = 32;
+static constexpr int64_t GGML_CUDA_MOE_REDUCE_MAX_BATCH     = 32;
+static constexpr int64_t GGML_CUDA_MOE_REDUCE_MMQ_MAX_BATCH = 512;
 
 static inline bool ggml_cuda_mmvq_type_supported(enum ggml_type type) {
     switch (type) {
@@ -179,15 +180,17 @@ static inline bool ggml_cuda_match_mul_mat_id_reduce_impl(
         BlckSizeFn &&                        get_blck_size,
         NbytesFn &&                          get_nbytes,
         Src0ExtraBytesFn &&                  get_src0_span_bytes,
-        CanFuseSubgraphExtFn &&              can_fuse_subgraph_ext) {
+        CanFuseSubgraphExtFn &&              can_fuse_subgraph_ext,
+        bool                                 allow_mmq_batch = false) {
     if (!gf || raw_idx < 0 || raw_idx >= gf->n_nodes) {
         return false;
     }
     if (mmid_max_batch < 1) {
         return false;
     }
-    if (mmid_max_batch > (int) GGML_CUDA_MOE_REDUCE_MAX_BATCH) {
-        mmid_max_batch = (int) GGML_CUDA_MOE_REDUCE_MAX_BATCH;
+    const int cap = allow_mmq_batch ? (int) GGML_CUDA_MOE_REDUCE_MMQ_MAX_BATCH : (int) GGML_CUDA_MOE_REDUCE_MAX_BATCH;
+    if (mmid_max_batch > cap) {
+        mmid_max_batch = cap;
     }
 
     const int             n_nodes = gf->n_nodes;

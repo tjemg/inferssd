@@ -318,6 +318,75 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
         const float * row_x = src + size_t(row) * ncols;
         int * row_dst       = dst + size_t(row) * k;
 
+        // Exact 1-pass vectorized scan with zero shared-memory atomics:
+        // Each of the 256 threads keeps its exact top-2 (k1,i1),(k2,i2) plus 3rd-best guard (k3,i3).
+        // We bitonic-sort the 512 thread-top-2 candidates in shared memory and let T = candidate[k-1].
+        // If no thread has (k3,i3) better than T, every omitted element is <= (k3,i3) <= T,
+        // so the top-k of the 512 candidates is mathematically guaranteed bit-exact (incl. ties & NaNs).
+        {
+            uint32_t k1 = 0u, k2 = 0u, k3 = 0u;
+            int      i1 = INT_MAX, i2 = INT_MAX, i3 = INT_MAX;
+
+            auto push_cand = [&](uint32_t key, int idx) {
+                if (topk_pair_better(key, idx, k3, i3)) {
+                    if (topk_pair_better(key, idx, k2, i2)) {
+                        k3 = k2; i3 = i2;
+                        if (topk_pair_better(key, idx, k1, i1)) {
+                            k2 = k1; i2 = i1;
+                            k1 = key; i1 = idx;
+                        } else {
+                            k2 = key; i2 = idx;
+                        }
+                    } else {
+                        k3 = key; i3 = idx;
+                    }
+                }
+            };
+
+            // Warp-coalesced strided scan (128 B/warp cache-line reads) spreads adjacent token IDs
+            // across distinct threads, avoiding fallback clustering on contiguous high-logit token bands.
+            for (int i = tid; i < ncols; i += NTHREADS) {
+                push_cand(topk_float_to_ordered_u32(row_x[i]), i);
+            }
+
+            cand_key[tid]            = k1;
+            cand_idx[tid]            = i1;
+            cand_key[tid + NTHREADS] = k2;
+            cand_idx[tid + NTHREADS] = i2;
+            __syncthreads();
+
+            for (int size = 2; size <= MAX_CAND; size <<= 1) {
+                for (int stride = size >> 1; stride >= 1; stride >>= 1) {
+                    const int p0 = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1));
+                    const int p1 = p0 | stride;
+                    const bool want_better_first = ((p0 & size) == 0);
+                    const uint32_t ka = cand_key[p0];
+                    const int      ia = cand_idx[p0];
+                    const uint32_t kb = cand_key[p1];
+                    const int      ib = cand_idx[p1];
+                    const bool b_better = topk_pair_better(kb, ib, ka, ia);
+                    if (want_better_first ? b_better : !b_better) {
+                        cand_key[p0] = kb;
+                        cand_idx[p0] = ib;
+                        cand_key[p1] = ka;
+                        cand_idx[p1] = ia;
+                    }
+                    __syncthreads();
+                }
+            }
+
+            const uint32_t thresh_key = cand_key[k - 1];
+            const int      thresh_idx = cand_idx[k - 1];
+            const int need_fallback = __syncthreads_or(i3 != INT_MAX && topk_pair_better(k3, i3, thresh_key, thresh_idx));
+            if (!need_fallback) {
+                if (tid < k) {
+                    row_dst[tid] = cand_idx[tid];
+                }
+                __syncthreads();
+                continue;
+            }
+        }
+
         uint32_t prefix_mask = 0u;
         uint32_t prefix_val  = 0u;
         int out_pos = 0;

@@ -2,6 +2,11 @@
 #include "ggml.h"
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_gated_delta_net_fused(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor * dst,
+    ggml_tensor * s_prev_q8,
+    ggml_tensor * state_dst);
 
 struct ggml_cuda_gdn_replay_params {
     int32_t n_layers;
@@ -22,6 +27,16 @@ struct ggml_cuda_gdn_replay_params {
     float * const * h_r_live;
     const float * const * h_r_prev;
     const void * const * h_rx_buf;
+    int32_t n_tiny_tensors;
+    int32_t tiny_plane_stride;
+    const uint32_t * h_tiny_planes;
+    void * const * h_tiny_ptrs;
+    const size_t * h_tiny_row_bytes;
+    int32_t sync;
 };
 
 bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params * p);
+void ggml_cuda_gdn_replay_register_stream(int device, cudaStream_t stream);
+void ggml_cuda_gdn_replay_unregister_stream(int device, cudaStream_t stream);
+void ggml_cuda_gdn_replay_wait_stream(int device, cudaStream_t stream);
+void ggml_cuda_gdn_replay_sync_host(int device);

@@ -197,7 +197,7 @@ public:
     using gdn_replay_fn_t = bool (*)(ggml_backend_dev_t, const void *);
     gdn_replay_fn_t replay_fn = nullptr;
 
-    void apply_pending_replay();
+    void apply_pending_replay(bool sync = true);
 
 private:
     const llm_arch        arch;

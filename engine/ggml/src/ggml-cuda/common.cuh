@@ -1426,6 +1426,66 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
     bool stream_capturing = false;
 
+    // Two-slot graph-scoped reuse cache for MMQ Q8_1 quantized activations (slot 0 = dense,
+    // slot 1 = MoE) and mm_ids_helper tables. Valid only on stream 0; allocated outside graph
+    // capture and invalidated whenever any op overwrites src1/ids.
+    struct mmq_reuse_cache_t {
+        struct q8_slot_t {
+            char *       buf           = nullptr;
+            size_t       cap           = 0;
+            bool         valid         = false;
+            const void * src1_ptr      = nullptr;
+            size_t       src1_bytes    = 0;
+            const void * ids_ptr       = nullptr;
+            size_t       ids_bytes     = 0;
+            int64_t      ne10 = 0, ne11 = 0, ne12 = 0, ne13 = 0;
+            int64_t      s11  = 0, s12  = 0, s13  = 0;
+            int64_t      n_expert_used = 0, ne02 = 0;
+            int          ds_layout     = -1;
+            bool         is_mxfp4      = false;
+        };
+
+        char *    q8_buf   = nullptr;
+        size_t    q8_cap   = 0;
+        q8_slot_t q8[2];
+        int32_t * ids_buf  = nullptr;
+        size_t    ids_cap  = 0; // capacity in int32_t elements
+
+        bool        ids_valid = false;
+        const void * ids_ptr   = nullptr;
+        size_t      ids_bytes  = 0;
+        int64_t     ids_ne02 = 0, ids_ne12 = 0, ids_n_expert_used = 0, ids_ne11 = 0;
+        int         ids_si1  = 0, ids_sis1 = 0;
+
+        bool any_valid() const {
+            return q8[0].valid || q8[1].valid || ids_valid;
+        }
+        void reset() {
+            q8[0].valid = false;
+            q8[1].valid = false;
+            ids_valid   = false;
+        }
+        void invalidate_range(const void * ptr, size_t bytes) {
+            if (!ptr || bytes == 0) { return; }
+            const uintptr_t w0 = (uintptr_t) ptr;
+            const uintptr_t w1 = w0 + bytes;
+            auto overlaps = [&](const void * p, size_t b) -> bool {
+                if (!p || b == 0) { return false; }
+                const uintptr_t p0 = (uintptr_t) p;
+                const uintptr_t p1 = p0 + b;
+                return w0 < p1 && p0 < w1;
+            };
+            for (int s = 0; s < 2; ++s) {
+                if (q8[s].valid && (overlaps(q8[s].src1_ptr, q8[s].src1_bytes) || overlaps(q8[s].ids_ptr, q8[s].ids_bytes))) {
+                    q8[s].valid = false;
+                }
+            }
+            if (ids_valid && overlaps(ids_ptr, ids_bytes)) {
+                ids_valid = false;
+            }
+        }
+    } mmq_reuse;
+
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
 

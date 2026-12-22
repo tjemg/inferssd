@@ -1041,15 +1041,22 @@ struct llama_gdn_replay_params_abi {
     float * const * h_r_live;
     const float * const * h_r_prev;
     const void * const * h_rx_buf;
+    int32_t n_tiny_tensors;
+    int32_t tiny_plane_stride;
+    const uint32_t * h_tiny_planes;
+    void * const * h_tiny_ptrs;
+    const size_t * h_tiny_row_bytes;
+    int32_t sync;
 };
 
-void llama_memory_recurrent::apply_pending_replay() {
+void llama_memory_recurrent::apply_pending_replay(bool sync) {
     if (!replay_mode || !replay_fn || !replay_dev || hparams.no_alloc || replay_gdn_layers.empty()) {
         return;
     }
 
-    std::vector<int32_t> cell_ids;
-    std::vector<int32_t> k_steps;
+    std::vector<int32_t>  cell_ids;
+    std::vector<int32_t>  k_steps;
+    std::vector<uint32_t> tiny_planes;
     std::vector<std::pair<int32_t, uint32_t>> plane_rollbacks;
 
     for (uint32_t s = 0; s < size; ++s) {
@@ -1064,6 +1071,7 @@ void llama_memory_recurrent::apply_pending_replay() {
         const int32_t k_step = int32_t(ntok - rs_idx[s]);
         cell_ids.push_back(cell_id);
         k_steps.push_back(k_step);
+        tiny_planes.push_back(rs_idx[s]);
         plane_rollbacks.emplace_back(cell_id, rs_idx[s]);
         rs_idx[s] = 0;
     }
@@ -1092,51 +1100,71 @@ void llama_memory_recurrent::apply_pending_replay() {
         h_rx_buf[li] = r_replay_x_l[il]->data;
     }
 
+    std::vector<void *>        h_tiny_ptrs;
+    std::vector<size_t>        h_tiny_row_bytes;
+    std::vector<ggml_tensor *> fallback_tiny;
+    auto collect_tiny = [&](const std::vector<ggml_tensor *> & vec) {
+        for (ggml_tensor * t : vec) {
+            if (!t) { continue; }
+            ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            ggml_backend_buffer_type_t buft = buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+            ggml_backend_dev_t tdev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            if (tdev == replay_dev && h_tiny_ptrs.size() < 16) {
+                h_tiny_ptrs.push_back(t->data);
+                h_tiny_row_bytes.push_back(t->nb[1]);
+            } else {
+                fallback_tiny.push_back(t);
+            }
+        }
+    };
+    collect_tiny(p_l);
+    collect_tiny(h_l);
+
     const int32_t k_dim   = (int32_t) hparams.ssm_d_state * (int32_t) hparams.ssm_n_group;
     const int32_t v_dim   = (int32_t) hparams.ssm_d_state * (int32_t) hparams.ssm_dt_rank;
     const int32_t conv_ch = k_dim * 2 + v_dim;
     const int32_t conv_cols = conv_ch > 0 ? (int32_t) (hparams.n_embd_r() / (uint32_t) conv_ch) : 0;
 
     llama_gdn_replay_params_abi rp{};
-    rp.n_layers      = n_layers;
-    rp.n_seqs_replay = (int32_t) cell_ids.size();
-    rp.h_cell_ids    = cell_ids.data();
-    rp.h_k_steps     = k_steps.data();
-    rp.n_rs_seq      = (int32_t) n_rs_seq;
-    rp.S_v           = (int32_t) hparams.ssm_d_state;
-    rp.H_v           = (int32_t) hparams.ssm_dt_rank;
-    rp.H_k           = (int32_t) hparams.ssm_n_group;
-    rp.conv_cols     = conv_cols;
-    rp.conv_channels = conv_ch;
-    rp.s_prev_f16    = replay_s_prev_mode;
-    rp.h_s_live      = h_s_live.data();
-    rp.h_s_prev      = h_s_prev.data();
-    rp.h_kv_buf      = h_kv_buf.data();
-    rp.h_gb_buf      = h_gb_buf.data();
-    rp.h_r_live      = h_r_live.data();
-    rp.h_r_prev      = h_r_prev.data();
-    rp.h_rx_buf      = h_rx_buf.data();
+    rp.n_layers          = n_layers;
+    rp.n_seqs_replay     = (int32_t) cell_ids.size();
+    rp.h_cell_ids        = cell_ids.data();
+    rp.h_k_steps         = k_steps.data();
+    rp.n_rs_seq          = (int32_t) n_rs_seq;
+    rp.S_v               = (int32_t) hparams.ssm_d_state;
+    rp.H_v               = (int32_t) hparams.ssm_dt_rank;
+    rp.H_k               = (int32_t) hparams.ssm_n_group;
+    rp.conv_cols         = conv_cols;
+    rp.conv_channels     = conv_ch;
+    rp.s_prev_f16        = replay_s_prev_mode;
+    rp.h_s_live          = h_s_live.data();
+    rp.h_s_prev          = h_s_prev.data();
+    rp.h_kv_buf          = h_kv_buf.data();
+    rp.h_gb_buf          = h_gb_buf.data();
+    rp.h_r_live          = h_r_live.data();
+    rp.h_r_prev          = h_r_prev.data();
+    rp.h_rx_buf          = h_rx_buf.data();
+    rp.n_tiny_tensors    = (int32_t) h_tiny_ptrs.size();
+    rp.tiny_plane_stride = (int32_t) size;
+    rp.h_tiny_planes     = tiny_planes.data();
+    rp.h_tiny_ptrs       = h_tiny_ptrs.empty() ? nullptr : h_tiny_ptrs.data();
+    rp.h_tiny_row_bytes  = h_tiny_row_bytes.empty() ? nullptr : h_tiny_row_bytes.data();
+    rp.sync              = sync ? 1 : 0;
 
     if (!replay_fn(replay_dev, &rp)) {
         GGML_ABORT("GDN O(1) speculative replay failed");
     }
 
-    // Roll back tiny multi-plane p_l (PLE conv) and h_l (MTP hidden) tensors to plane 0.
-    auto rollback_tiny_planes = [&](const std::vector<ggml_tensor *> & vec) {
-        for (ggml_tensor * t : vec) {
-            if (!t) { continue; }
-            const size_t row_bytes = t->nb[1];
-            std::vector<uint8_t> tmp(row_bytes);
-            for (const auto & [cell_id, plane] : plane_rollbacks) {
-                const size_t src_off = (size_t(cell_id) + size_t(plane) * size_t(size)) * row_bytes;
-                const size_t dst_off = size_t(cell_id) * row_bytes;
-                ggml_backend_tensor_get(t, tmp.data(), src_off, row_bytes);
-                ggml_backend_tensor_set(t, tmp.data(), dst_off, row_bytes);
-            }
+    for (ggml_tensor * t : fallback_tiny) {
+        const size_t row_bytes = t->nb[1];
+        std::vector<uint8_t> tmp(row_bytes);
+        for (const auto & [cell_id, plane] : plane_rollbacks) {
+            const size_t src_off = (size_t(cell_id) + size_t(plane) * size_t(size)) * row_bytes;
+            const size_t dst_off = size_t(cell_id) * row_bytes;
+            ggml_backend_tensor_get(t, tmp.data(), src_off, row_bytes);
+            ggml_backend_tensor_set(t, tmp.data(), dst_off, row_bytes);
         }
-    };
-    rollback_tiny_planes(p_l);
-    rollback_tiny_planes(h_l);
+    }
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -1895,7 +1923,7 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
-    mem->apply_pending_replay();
+    mem->apply_pending_replay(/*sync=*/false);
     mem->find_slot(ubatches[i_next]);
 
     // the graph built for this ubatch keeps the requested state if the ubatch goes past its place

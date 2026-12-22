@@ -1,4 +1,6 @@
 #include "gated_delta_net.cuh"
+#include <algorithm>
+#include <atomic>
 
 // planes_t: the state after token t into plane n_tokens - 1 - t of `planes` (strides sp1 from a plane to the next, sp2
 // from a sequence to the next, in floats), and dst holds the attention output alone
@@ -30,7 +32,9 @@ gated_delta_net_cuda(const float * q,
                                      float         scale,
                                      float *       planes,
                                      int64_t       sp1,
-                                     int64_t       sp2) {
+                                     int64_t       sp2,
+                                     block_q8_0 *  s_prev_q8 = nullptr,
+                                     float *       state_dst = nullptr) {
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     // each warp owns one column, using warp-level primitives to reduce across rows
@@ -52,6 +56,83 @@ gated_delta_net_cuda(const float * q,
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
     static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
+
+    // Fast vectorized float4 (LDG.128/STG.128) + sub-warp-8 Q8_0 snapshot path for S_v == 128 on 32-lane warps.
+    // Enabled identically for both planes_t=false and planes_t=true so chained plane comparisons match bit-for-bit.
+    if constexpr (!KDA && S_v == 128 && warp_size == 32) {
+        float * state_out_v = (!planes_t && state_dst != nullptr && t_end == n_tokens) ? (state_dst + state_offset) : state;
+        const bool aligned16 =
+            ((((uintptr_t) curr_state | (uintptr_t) q | (uintptr_t) k | (uintptr_t) (planes_t ? planes : state_out_v)) & 15u) == 0u) &&
+            (((sq1 | sq2 | sq3 | (planes_t ? (sp1 | sp2) : 0)) & 3) == 0);
+        if (aligned16) {
+        float4 s4 = reinterpret_cast<const float4 *>(curr_state)[lane];
+
+        if (!planes_t && s_prev_q8 != nullptr && t_begin == 0) {
+            // 8 consecutive lanes own 32 contiguous floats = 1 exact block_q8_0.
+            float amax = fmaxf(fmaxf(fabsf(s4.x), fabsf(s4.y)), fmaxf(fabsf(s4.z), fabsf(s4.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 8));
+            const float d     = amax / 127.0f;
+            const float inv_d = d != 0.0f ? (127.0f / amax) : 0.0f;
+            const int blk = lane >> 3;
+            const int sub = lane & 7;
+            block_q8_0 * dst_q8 = s_prev_q8 + ((state_offset + col * S_v) >> 5) + blk;
+            if (sub == 0) {
+                dst_q8->d = __float2half(d);
+            }
+            const int8_t q0 = (int8_t) lrintf(s4.x * inv_d);
+            const int8_t q1 = (int8_t) lrintf(s4.y * inv_d);
+            const int8_t q2 = (int8_t) lrintf(s4.z * inv_d);
+            const int8_t q3 = (int8_t) lrintf(s4.w * inv_d);
+            const int base = sub << 2;
+            dst_q8->qs[base + 0] = q0;
+            dst_q8->qs[base + 1] = q1;
+            dst_q8->qs[base + 2] = q2;
+            dst_q8->qs[base + 3] = q3;
+        }
+
+        for (int t = (int) t_begin; t < (int) t_end; t++) {
+            const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+            const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+            const float beta_val = beta[gb_offset];
+            const float g_val    = expf(g[gb_offset]);
+
+            const float4 k4 = reinterpret_cast<const float4 *>(k_t)[lane];
+            const float4 q4 = reinterpret_cast<const float4 *>(q_t)[lane];
+
+            const float kv_shard = fmaf(s4.x, k4.x, fmaf(s4.y, k4.y, fmaf(s4.z, k4.z, s4.w * k4.w)));
+            const float kv_col   = warp_reduce_sum<32>(kv_shard);
+            const float delta    = (v_t[col] - g_val * kv_col) * beta_val;
+
+            s4.x = fmaf(g_val, s4.x, k4.x * delta);
+            s4.y = fmaf(g_val, s4.y, k4.y * delta);
+            s4.z = fmaf(g_val, s4.z, k4.z * delta);
+            s4.w = fmaf(g_val, s4.w, k4.w * delta);
+
+            const float attn_partial = fmaf(s4.x, q4.x, fmaf(s4.y, q4.y, fmaf(s4.z, q4.z, s4.w * q4.w)));
+            const float attn_col     = warp_reduce_sum<32>(attn_partial);
+            if (lane == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+            attn_data += S_v * H;
+
+            if constexpr (planes_t) {
+                float * plane = planes + (n_tokens - 1 - t) * sp1 + sequence * sp2 + h_idx * S_v * S_v + col * S_v;
+                reinterpret_cast<float4 *>(plane)[lane] = s4;
+            }
+        }
+
+        if constexpr (!planes_t) {
+            reinterpret_cast<float4 *>(state_out_v + col * S_v)[lane] = s4;
+        }
+        return;
+        }
+    }
+
     constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
     float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
@@ -60,6 +141,27 @@ gated_delta_net_cuda(const float * q,
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * warp_size + lane;
         s_shard[r]  = curr_state[i];
+    }
+
+    if constexpr (!planes_t && S_v >= QK8_0 && (S_v % QK8_0) == 0) {
+        if (s_prev_q8 != nullptr && t_begin == 0 && warp_size == QK8_0) {
+            block_q8_0 * dst_q8 = s_prev_q8 + ((state_offset + col * S_v) >> 5);
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const float v = s_shard[r];
+                float amax = fabsf(v);
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+                }
+                const float d     = amax / 127.0f;
+                const float inv_d = d != 0.0f ? (127.0f / amax) : 0.0f;
+                if (lane == 0) {
+                    dst_q8[r].d = __float2half(d);
+                }
+                dst_q8[r].qs[lane] = (int8_t) lrintf(v * inv_d);
+            }
+        }
     }
 
     for (int t = (int) t_begin; t < (int) t_end; t++) {
@@ -155,11 +257,12 @@ gated_delta_net_cuda(const float * q,
     }
 
     if constexpr (!planes_t) {
-        // Write state back to global memory (transposed layout)
+        // Write state back to global memory (transposed layout), or directly to final state_dst on last chunk
+        float * state_out = (state_dst != nullptr && t_end == n_tokens) ? (state_dst + state_offset) : state;
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * warp_size + lane;
-            state[col * S_v + i] = s_shard[r];
+            const int i              = r * warp_size + lane;
+            state_out[col * S_v + i] = s_shard[r];
         }
     }
 }
@@ -174,7 +277,8 @@ static void launch_gated_delta_net(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, float * planes_d, int64_t sp1, int64_t sp2, cudaStream_t stream) {
+        float scale, float * planes_d, int64_t sp1, int64_t sp2, cudaStream_t stream,
+        block_q8_0 * s_prev_q8_d = nullptr, float * state_dst_d = nullptr) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int num_warps = 4;
@@ -197,26 +301,30 @@ static void launch_gated_delta_net(
                 gated_delta_net_cuda<16, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2,
+                    s_prev_q8_d, state_dst_d);
                 break;
             case 32:
                 gated_delta_net_cuda<32, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2,
+                    s_prev_q8_d, state_dst_d);
                 break;
             case 64: {
                 gated_delta_net_cuda<64, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2,
+                    s_prev_q8_d, state_dst_d);
                 break;
             }
             case 128: {
                 gated_delta_net_cuda<128, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2,
+                    s_prev_q8_d, state_dst_d);
                 break;
             }
             default:
@@ -226,7 +334,11 @@ static void launch_gated_delta_net(
     }
 }
 
-void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_gated_delta_net_fused(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        ggml_tensor * s_prev_q8,
+        ggml_tensor * state_dst) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -293,6 +405,9 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int64_t sp1      = planes ? planes->nb[1] / sizeof(float) : 0;
     const int64_t sp2      = planes ? planes->nb[2] / sizeof(float) : 0;
 
+    block_q8_0 * s_prev_q8_d = (!planes && s_prev_q8) ? (block_q8_0 *) s_prev_q8->data : nullptr;
+    float *      state_dst_d = (!planes && state_dst) ? (float *) state_dst->data : nullptr;
+
     if (kda) {
         if (planes) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
@@ -301,7 +416,8 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
         } else {
             launch_gated_delta_net<true, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, planes_d, sp1, sp2, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, planes_d, sp1, sp2, stream,
+                s_prev_q8_d, state_dst_d);
         }
     } else {
         if (planes) {
@@ -311,9 +427,14 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
         } else {
             launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, planes_d, sp1, sp2, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, planes_d, sp1, sp2, stream,
+                s_prev_q8_d, state_dst_d);
         }
     }
+}
+
+void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_gated_delta_net_fused(ctx, dst, nullptr, nullptr);
 }
 
 
@@ -323,10 +444,12 @@ namespace {
 
 constexpr int GDN_REPLAY_MAX_LAYERS = 128;
 constexpr int GDN_REPLAY_MAX_SEQS   = 128;
+constexpr int GDN_REPLAY_MAX_TINY   = 16;
 
 struct gdn_replay_dev_args {
-    int32_t cell_ids[GDN_REPLAY_MAX_SEQS];
-    int32_t k_steps[GDN_REPLAY_MAX_SEQS];
+    int32_t  cell_ids[GDN_REPLAY_MAX_SEQS];
+    int32_t  k_steps[GDN_REPLAY_MAX_SEQS];
+    uint32_t tiny_planes[GDN_REPLAY_MAX_SEQS];
     float * s_live[GDN_REPLAY_MAX_LAYERS];
     const void * s_prev[GDN_REPLAY_MAX_LAYERS];
     const half * kv_buf[GDN_REPLAY_MAX_LAYERS];
@@ -334,6 +457,8 @@ struct gdn_replay_dev_args {
     float * r_live[GDN_REPLAY_MAX_LAYERS];
     const float * r_prev[GDN_REPLAY_MAX_LAYERS];
     const half * rx_buf[GDN_REPLAY_MAX_LAYERS];
+    void * tiny_ptrs[GDN_REPLAY_MAX_TINY];
+    size_t tiny_row_bytes[GDN_REPLAY_MAX_TINY];
 };
 
 template <int S_v, int S_PREV_MODE>
@@ -357,6 +482,54 @@ static __global__ void gdn_replay_s_kernel(
 
     const int64_t state_stride = (int64_t) S_v * S_v * H_v;
     const int64_t head_off     = (int64_t) cell * state_stride + (int64_t) h_idx * S_v * S_v + (int64_t) col * S_v;
+
+    if constexpr (S_v == 128 && S_PREV_MODE == 2) {
+        const int blk  = lane >> 3;
+        const int sub  = lane & 7;
+        const int base = sub << 2;
+        const block_q8_0 * sp = (const block_q8_0 *) args->s_prev[l_idx] + (head_off >> 5) + blk;
+        const float d = __half2float(sp->d);
+        float4 s4 = make_float4(
+            d * float(sp->qs[base + 0]),
+            d * float(sp->qs[base + 1]),
+            d * float(sp->qs[base + 2]),
+            d * float(sp->qs[base + 3]));
+
+        const int k_dim  = H_k * S_v;
+        const int v_dim  = H_v * S_v;
+        const int kv_dim = k_dim + v_dim;
+        const int gb_dim = 2 * H_v;
+        const int h_k    = h_idx % H_k;
+
+        const half  * kv_seq = args->kv_buf[l_idx] + (int64_t) cell * n_rs_seq * kv_dim;
+        const float * gb_seq = args->gb_buf[l_idx] + (int64_t) cell * n_rs_seq * gb_dim;
+
+        for (int t = 0; t < k_step; ++t) {
+            const half  * kv_t = kv_seq + (int64_t) t * kv_dim;
+            const half  * k_t  = kv_t + (int64_t) h_k * S_v;
+            const half  * v_t  = kv_t + k_dim + (int64_t) h_idx * S_v;
+            const float * gb_t = gb_seq + (int64_t) t * gb_dim;
+
+            const float g_val    = expf(gb_t[h_idx]);
+            const float beta_val = gb_t[H_v + h_idx];
+            const float v_col    = __half2float(v_t[col]);
+
+            const half2 * k2p = reinterpret_cast<const half2 *>(k_t) + (lane << 1);
+            const float2 ka   = __half22float2(k2p[0]);
+            const float2 kb   = __half22float2(k2p[1]);
+
+            const float kv_shard  = fmaf(s4.x, ka.x, fmaf(s4.y, ka.y, fmaf(s4.z, kb.x, s4.w * kb.y)));
+            const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
+            const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+            s4.x = fmaf(g_val, s4.x, ka.x * delta_col);
+            s4.y = fmaf(g_val, s4.y, ka.y * delta_col);
+            s4.z = fmaf(g_val, s4.z, kb.x * delta_col);
+            s4.w = fmaf(g_val, s4.w, kb.y * delta_col);
+        }
+        reinterpret_cast<float4 *>(args->s_live[l_idx] + head_off)[lane] = s4;
+        return;
+    }
 
     float s_shard[rows_per_lane];
     if constexpr (S_PREV_MODE == 2) {
@@ -449,27 +622,139 @@ static __global__ void gdn_replay_r_kernel(
     }
 }
 
+static __global__ void gdn_replay_tiny_planes_kernel(
+        const gdn_replay_dev_args * __restrict__ args,
+        int32_t plane_stride) {
+    const int s_idx = blockIdx.y;
+    const int t_idx = blockIdx.z;
+
+    const int      cell_id   = args->cell_ids[s_idx];
+    const uint32_t plane     = args->tiny_planes[s_idx];
+    const size_t   row_bytes = args->tiny_row_bytes[t_idx];
+    if (plane == 0 || row_bytes == 0) { return; }
+
+    uint8_t * base = (uint8_t *) args->tiny_ptrs[t_idx];
+    const uint8_t * src = base + (size_t(cell_id) + size_t(plane) * size_t(plane_stride)) * row_bytes;
+    uint8_t *       dst = base + size_t(cell_id) * row_bytes;
+
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+
+    if (((uintptr_t) src & 15u) == 0 && ((uintptr_t) dst & 15u) == 0 && (row_bytes & 15u) == 0) {
+        const size_t n_vec = row_bytes >> 4;
+        const uint4 * src4 = (const uint4 *) src;
+        uint4 *       dst4 = (uint4 *) dst;
+        for (size_t i = tid; i < n_vec; i += stride) {
+            dst4[i] = src4[i];
+        }
+    } else {
+        for (size_t i = tid; i < row_bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+struct gdn_replay_dev_state {
+    bool                  initialized = false;
+    cudaStream_t          registered_stream = nullptr;
+    cudaStream_t          last_launch_stream = nullptr;
+    cudaEvent_t           done_ev = nullptr;
+    gdn_replay_dev_args * d_args[2] = { nullptr, nullptr };
+    gdn_replay_dev_args * h_args[2] = { nullptr, nullptr };
+    cudaEvent_t           args_ev[2] = { nullptr, nullptr };
+    bool                  args_in_flight[2] = { false, false };
+    int                   ring_idx = 0;
+    std::atomic<bool>     done_pending{false};
+};
+
+static gdn_replay_dev_state g_gdn_replay_state[GGML_CUDA_MAX_DEVICES];
+
+static void gdn_replay_ensure_init(int device) {
+    auto & st = g_gdn_replay_state[device];
+    if (st.initialized) { return; }
+    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaEventCreateWithFlags(&st.done_ev, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) {
+        CUDA_CHECK(cudaMalloc(&st.d_args[i], sizeof(gdn_replay_dev_args)));
+        CUDA_CHECK(cudaMallocHost(&st.h_args[i], sizeof(gdn_replay_dev_args)));
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.args_ev[i], cudaEventDisableTiming));
+    }
+    st.initialized = true;
+}
+
 } // namespace
+
+void ggml_cuda_gdn_replay_register_stream(int device, cudaStream_t stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
+    g_gdn_replay_state[device].registered_stream = stream;
+}
+
+void ggml_cuda_gdn_replay_unregister_stream(int device, cudaStream_t stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
+    auto & st = g_gdn_replay_state[device];
+    if (st.registered_stream == stream) {
+        if (st.done_pending.load(std::memory_order_acquire)) {
+            CUDA_CHECK(cudaEventSynchronize(st.done_ev));
+            st.done_pending.store(false, std::memory_order_release);
+        }
+        st.registered_stream = nullptr;
+    }
+}
+
+void ggml_cuda_gdn_replay_wait_stream(int device, cudaStream_t stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return; }
+    auto & st = g_gdn_replay_state[device];
+    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
+    if (stream == st.last_launch_stream) {
+        // Same FIFO stream: strictly ordered already with zero synchronization overhead.
+        if (cudaEventQuery(st.done_ev) == cudaSuccess) {
+            st.done_pending.store(false, std::memory_order_release);
+        }
+        return;
+    }
+    if (cudaEventQuery(st.done_ev) == cudaSuccess) {
+        st.done_pending.store(false, std::memory_order_release);
+        return;
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(stream, st.done_ev, 0));
+}
+
+void ggml_cuda_gdn_replay_sync_host(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return; }
+    auto & st = g_gdn_replay_state[device];
+    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
+    CUDA_CHECK(cudaEventSynchronize(st.done_ev));
+    st.done_pending.store(false, std::memory_order_release);
+}
 
 bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params * p) {
     if (!p || p->n_layers <= 0 || p->n_seqs_replay <= 0 ||
             p->n_layers > GDN_REPLAY_MAX_LAYERS || p->n_seqs_replay > GDN_REPLAY_MAX_SEQS ||
+            p->n_tiny_tensors < 0 || p->n_tiny_tensors > GDN_REPLAY_MAX_TINY ||
             p->S_v != 128 || p->H_v <= 0 || p->H_k <= 0 || (p->H_v % p->H_k) != 0) {
         return false;
     }
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return false; }
 
+    gdn_replay_ensure_init(device);
+    auto & st = g_gdn_replay_state[device];
     CUDA_CHECK(cudaSetDevice(device));
 
-    static gdn_replay_dev_args * d_args_by_dev[GGML_CUDA_MAX_DEVICES] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return false; }
-    if (!d_args_by_dev[device]) {
-        CUDA_CHECK(cudaMalloc(&d_args_by_dev[device], sizeof(gdn_replay_dev_args)));
+    cudaStream_t stream = st.registered_stream; // nullptr -> default stream 0 if no backend stream registered yet
+    st.last_launch_stream = stream;
+
+    const int slot = st.ring_idx;
+    st.ring_idx ^= 1;
+    if (st.args_in_flight[slot]) {
+        CUDA_CHECK(cudaEventSynchronize(st.args_ev[slot]));
+        st.args_in_flight[slot] = false;
     }
 
-    gdn_replay_dev_args h_args{};
+    gdn_replay_dev_args & h_args = *st.h_args[slot];
     for (int i = 0; i < p->n_seqs_replay; ++i) {
-        h_args.cell_ids[i] = p->h_cell_ids[i];
-        h_args.k_steps[i]  = p->h_k_steps[i];
+        h_args.cell_ids[i]    = p->h_cell_ids[i];
+        h_args.k_steps[i]     = p->h_k_steps[i];
+        h_args.tiny_planes[i] = p->h_tiny_planes ? p->h_tiny_planes[i] : 0u;
     }
     for (int l = 0; l < p->n_layers; ++l) {
         h_args.s_live[l] = p->h_s_live[l];
@@ -480,29 +765,54 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
         h_args.r_prev[l] = p->h_r_prev[l];
         h_args.rx_buf[l] = (const half *) p->h_rx_buf[l];
     }
+    size_t max_tiny_bytes = 0;
+    for (int t = 0; t < p->n_tiny_tensors; ++t) {
+        h_args.tiny_ptrs[t]      = p->h_tiny_ptrs[t];
+        h_args.tiny_row_bytes[t] = p->h_tiny_row_bytes[t];
+        if (p->h_tiny_row_bytes[t] > max_tiny_bytes) {
+            max_tiny_bytes = p->h_tiny_row_bytes[t];
+        }
+    }
 
-    CUDA_CHECK(cudaMemcpyAsync(d_args_by_dev[device], &h_args, sizeof(h_args), cudaMemcpyHostToDevice, 0));
+    CUDA_CHECK(cudaMemcpyAsync(st.d_args[slot], &h_args, sizeof(h_args), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(st.args_ev[slot], stream));
+    st.args_in_flight[slot] = true;
 
     const dim3 s_block(32, 4, 1);
     const dim3 s_grid((unsigned) (p->H_v * (p->S_v / 4)), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
     if (p->s_prev_f16 == 2) {
-        gdn_replay_s_kernel<128, 2><<<s_grid, s_block, 0, 0>>>(
-            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+        gdn_replay_s_kernel<128, 2><<<s_grid, s_block, 0, stream>>>(
+            st.d_args[slot], p->n_rs_seq, p->H_v, p->H_k);
     } else if (p->s_prev_f16 == 1) {
-        gdn_replay_s_kernel<128, 1><<<s_grid, s_block, 0, 0>>>(
-            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+        gdn_replay_s_kernel<128, 1><<<s_grid, s_block, 0, stream>>>(
+            st.d_args[slot], p->n_rs_seq, p->H_v, p->H_k);
     } else {
-        gdn_replay_s_kernel<128, 0><<<s_grid, s_block, 0, 0>>>(
-            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+        gdn_replay_s_kernel<128, 0><<<s_grid, s_block, 0, stream>>>(
+            st.d_args[slot], p->n_rs_seq, p->H_v, p->H_k);
     }
 
     if (p->conv_cols > 0 && p->conv_channels > 0) {
         const dim3 r_block(256, 1, 1);
         const dim3 r_grid((unsigned) ((p->conv_channels + 255) / 256), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
-        gdn_replay_r_kernel<<<r_grid, r_block, 0, 0>>>(
-            d_args_by_dev[device], p->n_rs_seq, p->conv_cols, p->conv_channels);
+        gdn_replay_r_kernel<<<r_grid, r_block, 0, stream>>>(
+            st.d_args[slot], p->n_rs_seq, p->conv_cols, p->conv_channels);
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(0));
+    if (p->n_tiny_tensors > 0 && max_tiny_bytes > 0) {
+        const size_t n_vec = (max_tiny_bytes + 15u) >> 4;
+        const unsigned blocks_x = (unsigned) std::min<size_t>(std::max<size_t>((n_vec + 255u) / 256u, 1u), 64u);
+        const dim3 t_block(256, 1, 1);
+        const dim3 t_grid(blocks_x, (unsigned) p->n_seqs_replay, (unsigned) p->n_tiny_tensors);
+        gdn_replay_tiny_planes_kernel<<<t_grid, t_block, 0, stream>>>(
+            st.d_args[slot], p->tiny_plane_stride);
+    }
+
+    CUDA_CHECK(cudaEventRecord(st.done_ev, stream));
+    st.done_pending.store(true, std::memory_order_release);
+
+    if (p->sync || stream == nullptr) {
+        CUDA_CHECK(cudaEventSynchronize(st.done_ev));
+        st.done_pending.store(false, std::memory_order_release);
+    }
     return true;
 }

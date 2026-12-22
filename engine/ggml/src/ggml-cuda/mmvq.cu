@@ -2243,6 +2243,224 @@ static __device__ __forceinline__ void mmvq_moe_grouped_tile(
     }
 }
 
+
+template <ggml_type type, int NC>
+static __device__ __forceinline__ void mmvq_moe_vec_dot_hoisted(
+        const void * __restrict__ vx,
+        const block_q8_1 * __restrict__ vy,
+        const int32_t * __restrict__ s_src1,
+        const int64_t stride_col_y,
+        const int kby,
+        const int64_t x_idx,
+        const int iqs,
+        float (&acc)[NC]) {
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        const block_q4_K * bq4_K = (const block_q4_K *) vx + x_idx;
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_off     = (iqs / 2) % 4;
+        const int * q4       = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * q8_off);
+
+        const int v0 = ggml_cuda_ld_weight<true>(&q4[0]);
+        const int v1 = ggml_cuda_ld_weight<true>(&q4[4]);
+        const int v0_0 = (v0 >> 0) & 0x0F0F0F0F;
+        const int v1_0 = (v1 >> 0) & 0x0F0F0F0F;
+        const int v0_1 = (v0 >> 4) & 0x0F0F0F0F;
+        const int v1_1 = (v1 >> 4) & 0x0F0F0F0F;
+
+        const uint32_t sc_packed = load_q45_k_scales_packed<true>((const uint16_t *) bq4_K->scales, bq8_offset / 2);
+        const float2 dm4f = __half22float2(ggml_cuda_ld_weight<true>(&bq4_K->dm));
+        const float ds0 = dm4f.x * float(uint8_t(sc_packed >>  0));
+        const float ds1 = dm4f.x * float(uint8_t(sc_packed >>  8));
+        const float dm0 = dm4f.y * float(uint8_t(sc_packed >> 16));
+        const float dm1 = dm4f.y * float(uint8_t(sc_packed >> 24));
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1 * bq8 = vy + (int64_t) s_src1[c] * stride_col_y + kby + bq8_offset;
+            const float d8_0 = __low2float(bq8[0].ds);
+            const int * q8_0 = (const int *) bq8[0].qs + q8_off;
+            const int u0_0 = q8_0[0];
+            const int u1_0 = q8_0[4];
+            const int dot1_0 = ggml_cuda_dp4a(v1_0, u1_0, ggml_cuda_dp4a(v0_0, u0_0, 0));
+            const int dot2_0 = ggml_cuda_dp4a(0x01010101, u1_0, ggml_cuda_dp4a(0x01010101, u0_0, 0));
+
+            const float d8_1 = __low2float(bq8[1].ds);
+            const int * q8_1 = (const int *) bq8[1].qs + q8_off;
+            const int u0_1 = q8_1[0];
+            const int u1_1 = q8_1[4];
+            const int dot1_1 = ggml_cuda_dp4a(v1_1, u1_1, ggml_cuda_dp4a(v0_1, u0_1, 0));
+            const int dot2_1 = ggml_cuda_dp4a(0x01010101, u1_1, ggml_cuda_dp4a(0x01010101, u0_1, 0));
+
+            acc[c] += d8_0 * (ds0 * float(dot1_0) - dm0 * float(dot2_0))
+                    + d8_1 * (ds1 * float(dot1_1) - dm1 * float(dot2_1));
+        }
+    } else if constexpr (type == GGML_TYPE_Q5_K) {
+        const block_q5_K * bq5_K = (const block_q5_K *) vx + x_idx;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_off     = (iqs / 2) % 4;
+        const int * ql       = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * q8_off);
+        const int * qh       = (const int *)(bq5_K->qh + 4 * q8_off);
+
+        const int vl0 = ggml_cuda_ld_weight<true>(&ql[0]);
+        const int vl1 = ggml_cuda_ld_weight<true>(&ql[4]);
+        const int vh0 = ggml_cuda_ld_weight<true>(&qh[0]) >> bq8_offset;
+        const int vh1 = ggml_cuda_ld_weight<true>(&qh[4]) >> bq8_offset;
+
+        const int v0_0 = ((vl0 >> 0) & 0x0F0F0F0F) | (((vh0 >> 0) << 4) & 0x10101010);
+        const int v1_0 = ((vl1 >> 0) & 0x0F0F0F0F) | (((vh1 >> 0) << 4) & 0x10101010);
+        const int v0_1 = ((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 1) << 4) & 0x10101010);
+        const int v1_1 = ((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 1) << 4) & 0x10101010);
+
+        const uint32_t sc_packed = load_q45_k_scales_packed<true>((const uint16_t *) bq5_K->scales, bq8_offset / 2);
+        const float2 dm5f = __half22float2(ggml_cuda_ld_weight<true>(&bq5_K->dm));
+        const float ds0 = dm5f.x * float(uint8_t(sc_packed >>  0));
+        const float ds1 = dm5f.x * float(uint8_t(sc_packed >>  8));
+        const float dm0 = dm5f.y * float(uint8_t(sc_packed >> 16));
+        const float dm1 = dm5f.y * float(uint8_t(sc_packed >> 24));
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1 * bq8 = vy + (int64_t) s_src1[c] * stride_col_y + kby + bq8_offset;
+            const float d8_0 = __low2float(bq8[0].ds);
+            const int * q8_0 = (const int *) bq8[0].qs + q8_off;
+            const int u0_0 = q8_0[0];
+            const int u1_0 = q8_0[4];
+            const int dot1_0 = ggml_cuda_dp4a(v0_0, u0_0, ggml_cuda_dp4a(v1_0, u1_0, 0));
+            const int dot2_0 = ggml_cuda_dp4a(0x01010101, u0_0, ggml_cuda_dp4a(0x01010101, u1_0, 0));
+
+            const float d8_1 = __low2float(bq8[1].ds);
+            const int * q8_1 = (const int *) bq8[1].qs + q8_off;
+            const int u0_1 = q8_1[0];
+            const int u1_1 = q8_1[4];
+            const int dot1_1 = ggml_cuda_dp4a(v0_1, u0_1, ggml_cuda_dp4a(v1_1, u1_1, 0));
+            const int dot2_1 = ggml_cuda_dp4a(0x01010101, u0_1, ggml_cuda_dp4a(0x01010101, u1_1, 0));
+
+            acc[c] += d8_0 * (ds0 * float(dot1_0) - dm0 * float(dot2_0))
+                    + d8_1 * (ds1 * float(dot1_1) - dm1 * float(dot2_1));
+        }
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        const block_q6_K * bq6_K = (const block_q6_K *) vx + x_idx;
+        const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift     = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+
+        const int vl = get_int_b2<true>(bq6_K->ql, iqs);
+        const int vh = get_int_b2<true>(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+
+        const float d   = __half2float(ggml_cuda_ld_weight<true>(&bq6_K->d));
+        const float ds0 = d * float(ggml_cuda_ld_weight<true>(&bq6_K->scales[scale_offset + 0]));
+        const float ds1 = d * float(ggml_cuda_ld_weight<true>(&bq6_K->scales[scale_offset + 4]));
+
+        const int vi0 = __vsubss4(((vl >> 0) & 0x0F0F0F0F) | (((vh >> 0) << 4) & 0x30303030), 0x20202020);
+        const int vi1 = __vsubss4(((vl >> 4) & 0x0F0F0F0F) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+
+        const int q8_i = iqs % QI8_1;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1 * bq8 = vy + (int64_t) s_src1[c] * stride_col_y + kby + bq8_offset;
+            const int u0 = get_int_b4(bq8[0].qs, q8_i);
+            const int u1 = get_int_b4(bq8[2].qs, q8_i);
+            const float d8_0 = __low2float(bq8[0].ds);
+            const float d8_1 = __low2float(bq8[2].ds);
+            acc[c] += d8_0 * (ds0 * float(ggml_cuda_dp4a(vi0, u0, 0)))
+                    + d8_1 * (ds1 * float(ggml_cuda_dp4a(vi1, u1, 0)));
+        }
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        const block_iq4_xs * bq4 = (const block_iq4_xs *) vx + x_idx;
+        int2 v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int aux_q4 = get_int_b4<true>(bq4->qs, iqs + j);
+            v[j] = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        }
+        const int ls = ((ggml_cuda_ld_weight<true>(&bq4->scales_l[iqs / 8]) >> (iqs & 0x04)) & 0x0F) |
+                       (((ggml_cuda_ld_weight<true>(&bq4->scales_h) >> (iqs / 2)) & 0x03) << 4);
+        const float ds = __half2float(ggml_cuda_ld_weight<true>(&bq4->d)) * float(ls - 32);
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1 * bq8 = vy + (int64_t) s_src1[c] * stride_col_y + kby + (iqs / 4);
+            int sumi = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sumi = ggml_cuda_dp4a(v[j].x, get_int_b4(bq8->qs, j + 0), sumi);
+                sumi = ggml_cuda_dp4a(v[j].y, get_int_b4(bq8->qs, j + 4), sumi);
+            }
+            acc[c] += ds * __low2float(bq8->ds) * float(sumi);
+        }
+    } else {
+        constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<true>(type);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            acc[c] += vec_dot_q_cuda(vx, vy + (int64_t) s_src1[c] * stride_col_y + kby, x_idx, iqs);
+        }
+    }
+}
+
+template <ggml_type type, int NWARPS, int ROWS_PER_WARP, int NC>
+static __device__ __forceinline__ void mmvq_moe_grouped_tile_hoisted(
+        const void * __restrict__ vx,
+        const block_q8_1 * __restrict__ vy,
+        const int32_t * __restrict__ ids_src1,
+        const int32_t * __restrict__ ids_dst,
+        float * __restrict__ dst,
+        const int col_base,
+        const int blocks_per_row_x,
+        const uint32_t row0_u,
+        const uint32_t nrows_x,
+        const int64_t kbx_offset,
+        const int64_t stride_row_x,
+        const int64_t stride_col_y,
+        const int64_t stride_col_dst) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    int32_t src1_idxs[NC];
+    int32_t dst_idxs[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        src1_idxs[c] = ids_src1[col_base + c];
+        dst_idxs[c]  = ids_dst[col_base + c];
+    }
+
+    float tmp[ROWS_PER_WARP][NC];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            tmp[r][c] = 0.0f;
+        }
+    }
+
+    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            if (r == 0 || row0_u + (uint32_t) r < nrows_x) {
+                const int64_t x_idx = kbx_offset + (int64_t) r * stride_row_x + kbx;
+                mmvq_moe_vec_dot_hoisted<type, NC>(vx, vy, src1_idxs, stride_col_y, kby, x_idx, kqs, tmp[r]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        if (r == 0 || row0_u + (uint32_t) r < nrows_x) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float s = warp_reduce_sum<warp_size>(tmp[r][c]);
+                if (threadIdx.x == 0) {
+                    dst[(int64_t) dst_idxs[c] * stride_col_dst + (int64_t) (row0_u + (uint32_t) r)] = s;
+                }
+            }
+        }
+    }
+}
+
 template <ggml_type type, int NWARPS = 4, int ROWS_PER_WARP = 2>
 __launch_bounds__(NWARPS * 32, 4)
 static __global__ void mul_mat_vec_q_moe_grouped_kernel(
@@ -2275,21 +2493,21 @@ static __global__ void mul_mat_vec_q_moe_grouped_kernel(
 
     int c0 = 0;
     for (; c0 + 4 <= col_diff; c0 += 4) {
-        mmvq_moe_grouped_tile<type, NWARPS, ROWS_PER_WARP, 4>(
+        mmvq_moe_grouped_tile_hoisted<type, NWARPS, ROWS_PER_WARP, 4>(
             vx, vy, ids_src1, ids_dst, dst, col_low + c0, blocks_per_row_x,
             row0_u, nrows_x, kbx_offset, stride_row_x, stride_col_y, stride_col_dst);
     }
     const int rem = col_diff - c0;
     if (rem == 3) {
-        mmvq_moe_grouped_tile<type, NWARPS, ROWS_PER_WARP, 3>(
+        mmvq_moe_grouped_tile_hoisted<type, NWARPS, ROWS_PER_WARP, 3>(
             vx, vy, ids_src1, ids_dst, dst, col_low + c0, blocks_per_row_x,
             row0_u, nrows_x, kbx_offset, stride_row_x, stride_col_y, stride_col_dst);
     } else if (rem == 2) {
-        mmvq_moe_grouped_tile<type, NWARPS, ROWS_PER_WARP, 2>(
+        mmvq_moe_grouped_tile_hoisted<type, NWARPS, ROWS_PER_WARP, 2>(
             vx, vy, ids_src1, ids_dst, dst, col_low + c0, blocks_per_row_x,
             row0_u, nrows_x, kbx_offset, stride_row_x, stride_col_y, stride_col_dst);
     } else if (rem == 1) {
-        mmvq_moe_grouped_tile<type, NWARPS, ROWS_PER_WARP, 1>(
+        mmvq_moe_grouped_tile_hoisted<type, NWARPS, ROWS_PER_WARP, 1>(
             vx, vy, ids_src1, ids_dst, dst, col_low + c0, blocks_per_row_x,
             row0_u, nrows_x, kbx_offset, stride_row_x, stride_col_y, stride_col_dst);
     }
@@ -2321,9 +2539,11 @@ bool ggml_cuda_should_use_mmvq_moe_grouped(ggml_type type, int64_t n_experts, in
     if (n_experts < 32 || n_expert_used <= 0 || n_tokens <= 0) {
         return false;
     }
-    // Use expert-grouped MMVQ when expected active tokens per expert <= 6.0, avoiding padded MMQ tiles.
+    // Grouped MMVQ is optimal for low-occupancy single-sequence decode where each active expert
+    // handles ~1 token. Once average expert occupancy reaches > 0.4 tokens/expert, compact
+    // active-tile persistent MoE MMQ (with MMA + fused down-proj reduction) dominates.
     const int64_t avg_x10 = (n_tokens * n_expert_used * 10) / n_experts;
-    if (avg_x10 > 60) {
+    if (avg_x10 > 4) {
         return false;
     }
     switch (type) {

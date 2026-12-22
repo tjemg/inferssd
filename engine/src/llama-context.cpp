@@ -4598,9 +4598,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // deferred-expert decode graphs, and on small GPU-homed prefill tail batches (all experts
         // natively homed -> 0 CPU-sink nodes, no prefill workspace / host-page admission needed).
         const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
+        // Compact models (e.g. paired speculative drafters that alternate inject/noise graphs every
+        // step) have tiny CUDA graph footprints, so caching up to 256-token batched shapes avoids
+        // per-step graph rebuilds without inflating VRAM on large target models.
+        const uint32_t gf_cache_max_tokens = model.hparams.n_layer <= 12 ? 256u : GF_CACHE_MAX_TOKENS;
         const bool can_use_gf_cache =
             !graph_reuse_disable && !cparams.pipeline_parallel && !cparams.warmup &&
-            !(cpu_sink_runtime && prompt_pass && !all_experts_homed) && ubatch.n_tokens <= GF_CACHE_MAX_TOKENS;
+            !(cpu_sink_runtime && prompt_pass && !all_experts_homed) && ubatch.n_tokens <= gf_cache_max_tokens;
         if (can_use_gf_cache && !gf_cache.empty()) {
             for (size_t ci = gf_cache.size(); ci-- > 0;) {
                 if (gf_cache[ci].res->can_reuse(gparams_check)) {
@@ -4609,7 +4613,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     if (ggml_backend_sched_plan_swap(sched.get(), gf_cache[ci].plan)) {
                         std::swap(gf_res_prev, gf_cache[ci].res);
                         std::swap(gf_res_prev_n_tokens, gf_cache[ci].n_tokens);
-                        if (gf_cache[ci].n_tokens == 0 || gf_cache[ci].n_tokens > GF_CACHE_MAX_TOKENS) {
+                        if (gf_cache[ci].n_tokens == 0 || gf_cache[ci].n_tokens > gf_cache_max_tokens) {
                             gf_cache.erase(gf_cache.begin() + (ptrdiff_t) ci);
                         } else if (ci + 1 < gf_cache.size()) {
                             cached_graph_entry tmp = std::move(gf_cache[ci]);
@@ -4633,7 +4637,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (!cache_hit) {
             const bool can_detach_prev =
                 !graph_reuse_disable && !cparams.pipeline_parallel && !cparams.warmup &&
-                gf_res_prev_n_tokens > 0 && gf_res_prev_n_tokens <= GF_CACHE_MAX_TOKENS;
+                gf_res_prev_n_tokens > 0 && gf_res_prev_n_tokens <= gf_cache_max_tokens;
             if (can_detach_prev) {
                 ggml_backend_sched_synchronize(sched.get());
                 if (ggml_backend_sched_plan_t detached = ggml_backend_sched_plan_detach(sched.get())) {
