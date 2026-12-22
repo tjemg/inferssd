@@ -13281,6 +13281,13 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 layer.ssm_beta_in_s = create_tensor(tn(LLM_TENSOR_SSM_BETA, "input_scale", i), {1}, TENSOR_NOT_REQUIRED);
             }
         }
+        // top-level weight scales (e.g. NVFP4 scale2 for lm_head and DFlash fc)
+        if (!output_s && output) {
+            output_s = create_tensor(tn(LLM_TENSOR_OUTPUT, "scale"), {1}, TENSOR_NOT_REQUIRED);
+        }
+        if (!fc_s && fc) {
+            fc_s = create_tensor(tn(LLM_TENSOR_FC, "scale"), {1}, TENSOR_NOT_REQUIRED);
+        }
         if (arch == LLM_ARCH_INKLING2_LOOP) {
             // share physical weights across repeated core passes; each cache slot keeps its own KV and conv state
             for (int il = inkling2_n_phys; il < n_layer; ++il) {

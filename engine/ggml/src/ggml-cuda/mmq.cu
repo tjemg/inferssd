@@ -3,6 +3,7 @@
 #include "mmq-swiglu.cuh"
 #include "mmq-q8-fast.cuh"
 #include "mmq-q4k-fast.cuh"
+#include "mmq-nvfp4-fast.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -170,6 +171,11 @@ static void ggml_cuda_mul_mat_q_impl(
     const bool use_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
                             || GGML_CUDA_CC_IS_CDNA(cc);
 
+    if (!ids && src0->type == GGML_TYPE_NVFP4 &&
+        ggml_cuda_try_mul_mat_nvfp4_single(ctx, src0, src1, src1_up, nullptr, dst)) {
+        return;
+    }
+
     // TODO: tighter pool buffer size vs q8 path
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
 
@@ -193,7 +199,7 @@ static void ggml_cuda_mul_mat_q_impl(
                     sl.src1_ptr == src1_d && sl.ne10 == ne10 && sl.ne11 == ne11 &&
                     sl.ne12 == ne12 && sl.ne13 == ne13 &&
                     sl.s11 == s11 && sl.s12 == s12_in && sl.s13 == s13_in &&
-                    sl.ds_layout == ds_layout && sl.is_mxfp4 == use_native_mxfp4) {
+                    sl.ds_layout == ds_layout && sl.is_mxfp4 == use_native_mxfp4 && !sl.is_nvfp4_fast) {
                     hit_idx = si;
                     break;
                 }
@@ -215,6 +221,7 @@ static void ggml_cuda_mul_mat_q_impl(
                 slot.n_expert_used = 0; slot.ne02 = 0;
                 slot.ds_layout     = ds_layout;
                 slot.is_mxfp4      = use_native_mxfp4;
+                slot.is_nvfp4_fast = false;
                 src1_q8_1_ptr      = slot.buf;
                 ctx.mmq_reuse.dense_q8_rr = dst_idx ^ 1;
             }
@@ -472,7 +479,7 @@ bool ggml_cuda_try_mul_mat_q4_k_multi(
             if (sl.valid && sl.src1_ptr == src1_d && sl.ids_ptr == nullptr &&
                 sl.ne10 == ne10 && sl.ne11 == ne11 && sl.ne12 == ne12 && sl.ne13 == ne13 &&
                 sl.s11 == s11 && sl.s12 == s12_in && sl.s13 == s13_in &&
-                sl.ds_layout == ds_layout && !sl.is_mxfp4) {
+                sl.ds_layout == ds_layout && !sl.is_mxfp4 && !sl.is_nvfp4_fast) {
                 hit_idx = si;
                 break;
             }
@@ -494,6 +501,7 @@ bool ggml_cuda_try_mul_mat_q4_k_multi(
             slot.n_expert_used = 0; slot.ne02 = 0;
             slot.ds_layout     = ds_layout;
             slot.is_mxfp4      = false;
+            slot.is_nvfp4_fast = false;
             src1_q8_1_ptr      = slot.buf;
             ctx.mmq_reuse.dense_q8_rr = dst_idx ^ 1;
         }
@@ -510,6 +518,215 @@ bool ggml_cuda_try_mul_mat_q4_k_multi(
 
     return ggml_cuda_q4_k_fast::try_launch_q4_k_fast_multi(
         ctx, dsts, n_proj, src1_q8_1_ptr, ne00, ne11, stream);
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+static void quantize_or_reuse_nvfp4_fast(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src1,
+        const ggml_tensor * src1_up,
+        const int64_t K_blocks256,
+        const int64_t N_eff,
+        const int64_t s11,
+        const int64_t su1,
+        ggml_cuda_pool_alloc<char> & local_buf,
+        ggml_cuda_nvfp4_fast::block_nvfp4_4 * & Y_out,
+        float * & alpha_out,
+        cudaStream_t stream) {
+    const size_t y_bytes     = GGML_PAD((size_t) N_eff * (size_t) K_blocks256 * sizeof(ggml_cuda_nvfp4_fast::block_nvfp4_4), 16);
+    const size_t alpha_bytes = GGML_PAD((size_t) N_eff * sizeof(float), 16);
+    const size_t total_bytes = y_bytes + alpha_bytes;
+
+    const float * src1_d = (const float *) src1->data;
+    const int64_t ne10   = src1->ne[0];
+    const int64_t ne11   = src1->ne[1];
+    const int64_t ne12   = src1->ne[2];
+    const int64_t ne13   = src1->ne[3];
+    const size_t  ts1    = ggml_type_size(src1->type);
+    const int64_t s12    = src1->nb[2] / ts1;
+    const int64_t s13    = src1->nb[3] / ts1;
+
+    char * buf_ptr = nullptr;
+    bool hit = false;
+
+    if (!src1_up && ctx.curr_stream_no == 0 && ctx.mmq_reuse.q8[0].buf != nullptr && total_bytes <= ctx.mmq_reuse.q8[0].cap) {
+        int hit_idx = -1;
+        for (int si = 0; si < ggml_backend_cuda_context::mmq_reuse_cache_t::kNumDenseQ8; ++si) {
+            const auto & sl = ctx.mmq_reuse.q8[si];
+            if (sl.valid && sl.is_nvfp4_fast && sl.ids_ptr == nullptr &&
+                sl.src1_ptr == src1_d && sl.ne10 == ne10 && sl.ne11 == ne11 &&
+                sl.ne12 == ne12 && sl.ne13 == ne13 &&
+                sl.s11 == s11 && sl.s12 == s12 && sl.s13 == s13) {
+                hit_idx = si;
+                break;
+            }
+        }
+        if (hit_idx >= 0) {
+            hit = true;
+            buf_ptr = ctx.mmq_reuse.q8[hit_idx].buf;
+            ctx.mmq_reuse.dense_q8_rr = hit_idx ^ 1;
+        } else {
+            const int dst_idx = !ctx.mmq_reuse.q8[0].valid ? 0 : (!ctx.mmq_reuse.q8[1].valid ? 1 : ctx.mmq_reuse.dense_q8_rr);
+            auto & slot = ctx.mmq_reuse.q8[dst_idx];
+            slot.valid         = true;
+            slot.src1_ptr      = src1_d;
+            slot.src1_bytes    = ggml_nbytes(src1);
+            slot.ids_ptr       = nullptr;
+            slot.ids_bytes     = 0;
+            slot.ne10 = ne10; slot.ne11 = ne11; slot.ne12 = ne12; slot.ne13 = ne13;
+            slot.s11  = s11;  slot.s12  = s12;  slot.s13  = s13;
+            slot.n_expert_used = 0; slot.ne02 = 0;
+            slot.ds_layout     = -1;
+            slot.is_mxfp4      = false;
+            slot.is_nvfp4_fast = true;
+            buf_ptr            = slot.buf;
+            ctx.mmq_reuse.dense_q8_rr = dst_idx ^ 1;
+        }
+    } else {
+        local_buf.alloc(total_bytes);
+        buf_ptr = local_buf.ptr;
+    }
+
+    Y_out     = reinterpret_cast<ggml_cuda_nvfp4_fast::block_nvfp4_4 *>(buf_ptr);
+    alpha_out = reinterpret_cast<float *>(buf_ptr + y_bytes);
+
+    if (!hit) {
+        const float * up_d = src1_up ? (const float *) src1_up->data : nullptr;
+        ggml_cuda_nvfp4_fast::launch_quantize_nvfp4_fast(
+            src1_d, up_d, Y_out, alpha_out, (int) K_blocks256, (int) N_eff, s11, su1, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif
+
+bool ggml_cuda_try_mul_mat_nvfp4_single(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * src1_up,
+        const ggml_tensor * w_scale,
+        ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!ggml_cuda_nvfp4_fast::nvfp4_fast_hw_ok()) {
+        return false;
+    }
+    if (!src0 || !src1 || !dst ||
+        src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src1_up && (src1_up->type != GGML_TYPE_F32 || !ggml_are_same_shape(src1, src1_up) || src1_up->nb[0] != sizeof(float))) {
+        return false;
+    }
+    if (w_scale && (w_scale->type != GGML_TYPE_F32 || ggml_nelements(w_scale) != 1)) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    if (ne00 != ne10 || ne00 < 256 || (ne00 % 256) != 0 || ne01 < 1 || ne11 < 1 || ne02 != 1 || ne03 != 1) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(block_nvfp4) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if ((src0->nb[1] & 15) != 0 || (((uintptr_t) src0->data) & 15u) != 0u) {
+        return false;
+    }
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const int64_t su1 = src1_up ? (src1_up->nb[1] / sizeof(float)) : 0;
+    const int64_t s1  = dst->nb[1] / sizeof(float);
+    int64_t N_eff = ne11;
+    if (ne12 != 1 || ne13 != 1) {
+        if (s11 != ne10 || (int64_t) (src1->nb[2] / sizeof(float)) != ne11 * s11 ||
+            (int64_t) (src1->nb[3] / sizeof(float)) != ne12 * ne11 * s11) {
+            return false;
+        }
+        if (src1_up && (su1 != ne10 || (int64_t) (src1_up->nb[2] / sizeof(float)) != ne11 * su1 ||
+            (int64_t) (src1_up->nb[3] / sizeof(float)) != ne12 * ne11 * su1)) {
+            return false;
+        }
+        if (s1 != ne01 || dst->nb[2] != (size_t) ne11 * dst->nb[1] || dst->nb[3] != (size_t) ne12 * dst->nb[2]) {
+            return false;
+        }
+        N_eff = ne11 * ne12 * ne13;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> local_buf(ctx.pool());
+    ggml_cuda_nvfp4_fast::block_nvfp4_4 * Y_ptr = nullptr;
+    float * alpha_ptr = nullptr;
+    quantize_or_reuse_nvfp4_fast(ctx, src1, src1_up, ne00 / 256, N_eff, s11, su1, local_buf, Y_ptr, alpha_ptr, stream);
+
+    const float * w_s_d = w_scale ? (const float *) w_scale->data : nullptr;
+    return ggml_cuda_nvfp4_fast::try_launch_nvfp4_fast(
+        ctx, src0, (const char *) src0->data, Y_ptr, alpha_ptr, w_s_d, (float *) dst->data,
+        ne00, ne01, N_eff, s1, stream);
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, src1_up, w_scale, dst);
+    return false;
+#endif
+}
+
+bool ggml_cuda_try_mul_mat_nvfp4_multi(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * const * mm_nodes,
+        ggml_tensor * const * out_nodes,
+        const ggml_tensor * const * scale_nodes,
+        const int n_proj) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (n_proj < 2 || n_proj > 4 || !ggml_cuda_nvfp4_fast::nvfp4_fast_hw_ok()) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm_nodes[0]->src[0];
+    const ggml_tensor * src1 = mm_nodes[0]->src[1];
+    if (!src0 || !src1 || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || out_nodes[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    if (ne00 != ne10 || ne00 < 256 || (ne00 % 256) != 0 || ne11 < 5 || ne12 != 1 || ne13 != 1) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float)) {
+        return false;
+    }
+    for (int p = 0; p < n_proj; ++p) {
+        const ggml_tensor * w = mm_nodes[p]->src[0];
+        const ggml_tensor * o = out_nodes[p];
+        const ggml_tensor * s = scale_nodes[p];
+        if (!w || !o || mm_nodes[p]->src[1] != src1 || o->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_NVFP4 || w->ne[0] != ne00 || w->ne[1] < 64 ||
+            w->ne[2] != 1 || w->ne[3] != 1 ||
+            w->nb[0] != sizeof(block_nvfp4) || o->nb[0] != sizeof(float) ||
+            (w->nb[1] & 15) != 0 || (((uintptr_t) w->data) & 15u) != 0u) {
+            return false;
+        }
+        if (s && (s->type != GGML_TYPE_F32 || ggml_nelements(s) != 1)) {
+            return false;
+        }
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    ggml_cuda_pool_alloc<char> local_buf(ctx.pool());
+    ggml_cuda_nvfp4_fast::block_nvfp4_4 * Y_ptr = nullptr;
+    float * alpha_ptr = nullptr;
+    quantize_or_reuse_nvfp4_fast(ctx, src1, nullptr, ne00 / 256, ne11, s11, 0, local_buf, Y_ptr, alpha_ptr, stream);
+
+    return ggml_cuda_nvfp4_fast::try_launch_nvfp4_fast_multi(
+        ctx, mm_nodes, out_nodes, scale_nodes, n_proj, Y_ptr, alpha_ptr, ne00, ne11, stream);
+#else
+    GGML_UNUSED_VARS(ctx, mm_nodes, out_nodes, scale_nodes, n_proj);
+    return false;
+#endif
 }
 
 void ggml_cuda_mul_mat_q_swiglu(

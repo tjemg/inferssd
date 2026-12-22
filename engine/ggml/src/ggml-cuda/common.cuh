@@ -1443,6 +1443,7 @@ struct ggml_backend_cuda_context {
             int64_t      n_expert_used = 0, ne02 = 0;
             int          ds_layout     = -1;
             bool         is_mxfp4      = false;
+            bool         is_nvfp4_fast = false;
         };
 
         static constexpr int kNumDenseQ8 = 2;

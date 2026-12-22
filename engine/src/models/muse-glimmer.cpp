@@ -53,7 +53,7 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
             cb(Vproj, "Vcur", il);
             ggml_tensor * gate = nullptr;
             if (!crop_last_layer) {
-                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
                 cb(gate, "attn_gate_proj", il);
             }
 
@@ -98,7 +98,7 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
-                gate     = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                gate     = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
                 cb(gate, "attn_gate_proj", il);
             }
 
@@ -107,7 +107,7 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur);
+            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
             cb(cur, "attn_o_proj", il);
         }
 
@@ -124,9 +124,9 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
 
         // Dense SwiGLU FFN.
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -150,7 +150,7 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
     res->t_embd = cur;
 
     // LM head + logit scale + optional tanh softcap (merged scale so softcap fuses into one pass).
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(model.output, cur, model.output_s);
     if (hparams.f_final_logit_softcapping) {
         cur = ggml_scale(ctx0, cur, hparams.f_logit_scale / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);

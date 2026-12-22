@@ -3375,9 +3375,13 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     const bool prefer_mmq_q4k_mid = GGML_CUDA_CC_IS_NVIDIA(cc_sel) && turing_mma_available(cc_sel) &&
         src0->type == GGML_TYPE_Q4_K && src1->ne[1] > 4 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
         mmq_tiles_est > 16;
+    // For NVFP4 on Blackwell, native FP4 Tensor Core GEMM beats scalar MMVQ at batch >= 5.
+    const bool prefer_mmq_nvfp4_mid = GGML_CUDA_CC_IS_NVIDIA(cc_sel) && blackwell_mma_available(cc_sel) &&
+        src0->type == GGML_TYPE_NVFP4 && src1->ne[1] > 4 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        src0->ne[0] >= 256 && (src0->ne[0] % 256) == 0;
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && ((src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !prefer_mmq_q4k_mid) || use_ext_mmvq);
+        && ((src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !prefer_mmq_q4k_mid && !prefer_mmq_nvfp4_mid) || use_ext_mmvq);
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -6086,6 +6090,102 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                         }
                     }
 
+                    // Fuse NVFP4 MUL_MAT (+ optional trailing per-tensor scalar MUL) for 1..4 consecutive projections sharing src1.
+                    if (node->op == GGML_OP_MUL_MAT &&
+                        blackwell_mma_available(device_cc) &&
+                        node->src[0] != nullptr && node->src[1] != nullptr &&
+                        node->src[0]->type == GGML_TYPE_NVFP4 &&
+                        node->src[1]->type == GGML_TYPE_F32 &&
+                        node->type == GGML_TYPE_F32 &&
+                        node->src[1]->ne[1] >= 5 &&
+                        node->src[0]->ne[0] >= 256 && (node->src[0]->ne[0] % 256) == 0 &&
+                        node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+                        node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                        node->src[0]->buffer && !ggml_cuda_buffer_is_split(node->src[0]->buffer) &&
+                        ggml_backend_buffer_get_usage(node->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                        auto match_scalar_mul = [&](int mm_idx, ggml_tensor * mm, ggml_tensor * & out_t, const ggml_tensor * & scale_t) {
+                            out_t   = mm;
+                            scale_t = nullptr;
+                            if (mm_idx + 1 >= cgraph->n_nodes || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                                return 1;
+                            }
+                            ggml_tensor * mul = cgraph->nodes[mm_idx + 1];
+                            if (!mul || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 ||
+                                !ggml_are_same_shape(mul, mm) || mul->nb[0] != sizeof(float) ||
+                                !ggml_node_has_n_uses(cgraph, mm_idx, 1)) {
+                                return 1;
+                            }
+                            const ggml_tensor * sc = nullptr;
+                            if (mul->src[0] == mm && mul->src[1] && mul->src[1]->type == GGML_TYPE_F32 && ggml_nelements(mul->src[1]) == 1) {
+                                sc = mul->src[1];
+                            } else if (mul->src[1] == mm && mul->src[0] && mul->src[0]->type == GGML_TYPE_F32 && ggml_nelements(mul->src[0]) == 1) {
+                                sc = mul->src[0];
+                            }
+                            if (!sc || !sc->buffer || ggml_cuda_buffer_is_split(sc->buffer)) {
+                                return 1;
+                            }
+                            out_t   = mul;
+                            scale_t = sc;
+                            return 2;
+                        };
+
+                        const ggml_tensor * shared_src1 = node->src[1];
+                        const ggml_tensor * mm_nodes[4];
+                        ggml_tensor       * out_nodes[4];
+                        const ggml_tensor * scale_nodes[4];
+                        int n_multi = 0;
+                        int cur_idx = i;
+
+                        while (n_multi < 4 && cur_idx < cgraph->n_nodes) {
+                            ggml_tensor * nxt = cgraph->nodes[cur_idx];
+                            if (!nxt || nxt->op != GGML_OP_MUL_MAT ||
+                                nxt->src[1] != shared_src1 ||
+                                nxt->src[0] == nullptr ||
+                                nxt->src[0]->type != GGML_TYPE_NVFP4 ||
+                                nxt->type != GGML_TYPE_F32 ||
+                                nxt->src[0]->ne[0] != node->src[0]->ne[0] ||
+                                nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
+                                !nxt->src[0]->buffer || ggml_cuda_buffer_is_split(nxt->src[0]->buffer) ||
+                                ggml_backend_buffer_get_usage(nxt->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                                break;
+                            }
+                            if (n_multi > 0 && nxt->src[0]->ne[1] < 64) {
+                                break;
+                            }
+                            ggml_tensor * out_t = nullptr;
+                            const ggml_tensor * scale_t = nullptr;
+                            const int step = match_scalar_mul(cur_idx, nxt, out_t, scale_t);
+                            bool alias = (out_t->data == shared_src1->data);
+                            for (int m = 0; m < n_multi && !alias; ++m) {
+                                if (nxt->src[0] == out_nodes[m] || out_t->data == out_nodes[m]->data ||
+                                    (scale_t && scale_t == out_nodes[m])) {
+                                    alias = true;
+                                }
+                            }
+                            if (alias) {
+                                break;
+                            }
+                            mm_nodes[n_multi]    = nxt;
+                            out_nodes[n_multi]   = out_t;
+                            scale_nodes[n_multi] = scale_t;
+                            n_multi++;
+                            cur_idx += step;
+                            if (n_multi == 1 && nxt->src[0]->ne[1] < 64) {
+                                break;
+                            }
+                        }
+
+                        if (n_multi >= 2 && ggml_cuda_try_mul_mat_nvfp4_multi(*cuda_ctx, mm_nodes, out_nodes, scale_nodes, n_multi)) {
+                            i = cur_idx - 1;
+                            continue;
+                        }
+                        if (n_multi == 1 && scale_nodes[0] != nullptr &&
+                            ggml_cuda_try_mul_mat_nvfp4_single(*cuda_ctx, mm_nodes[0]->src[0], shared_src1, nullptr, scale_nodes[0], out_nodes[0])) {
+                            i = cur_idx - 1;
+                            continue;
+                        }
+                    }
+
                     if (node->op == GGML_OP_MUL) {
                         int dflash_end = -1;
                         if (ggml_cuda_try_fuse_dflash2_conv(*cuda_ctx, cgraph, i, dflash_end)) {
@@ -6110,6 +6210,36 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                         const ggml_tensor * up_t   = node->src[1];
                         if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
                             ggml_tensor * mm = cgraph->nodes[i + 1];
+                            if (mm->src[1] == node &&
+                                blackwell_mma_available(device_cc) &&
+                                mm->src[0] != nullptr && mm->src[0]->type == GGML_TYPE_NVFP4 &&
+                                gate_t->ne[1] >= 5 &&
+                                mm->src[0]->buffer && !ggml_cuda_buffer_is_split(mm->src[0]->buffer)) {
+                                ggml_tensor * out_t = mm;
+                                const ggml_tensor * scale_t = nullptr;
+                                if (i + 2 < cgraph->n_nodes && (mm->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                    ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+                                    ggml_tensor * mul = cgraph->nodes[i + 2];
+                                    if (mul && mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 &&
+                                        ggml_are_same_shape(mul, mm) && mul->nb[0] == sizeof(float)) {
+                                        const ggml_tensor * sc = nullptr;
+                                        if (mul->src[0] == mm && mul->src[1] && mul->src[1]->type == GGML_TYPE_F32 && ggml_nelements(mul->src[1]) == 1) {
+                                            sc = mul->src[1];
+                                        } else if (mul->src[1] == mm && mul->src[0] && mul->src[0]->type == GGML_TYPE_F32 && ggml_nelements(mul->src[0]) == 1) {
+                                            sc = mul->src[0];
+                                        }
+                                        if (sc && sc != node && sc != gate_t && sc != up_t &&
+                                            sc->buffer && !ggml_cuda_buffer_is_split(sc->buffer)) {
+                                            out_t   = mul;
+                                            scale_t = sc;
+                                        }
+                                    }
+                                }
+                                if (ggml_cuda_try_mul_mat_nvfp4_single(*cuda_ctx, mm->src[0], gate_t, up_t, scale_t, out_t)) {
+                                    i += scale_t ? 2 : 1;
+                                    continue;
+                                }
+                            }
                             if (mm->src[1] == node &&
                                 !(blackwell_mma_available(device_cc) && mm->src[0]->type == GGML_TYPE_MXFP4) &&
                                 ggml_cuda_mul_mat_select(*cuda_ctx, mm->src[0], node, mm) == GGML_CUDA_MUL_MAT_Q) {

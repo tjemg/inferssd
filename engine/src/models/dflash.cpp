@@ -400,7 +400,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
                 ggml_build_forward_expand(gf, res->t_h_nextn);
             }
         } else {
-            fused = build_norm(build_lora_mm(model.fc, input),
+            fused = build_norm(build_lora_mm(model.fc, input, model.fc_s),
                     model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
         }
         res->add_input(std::move(features));
@@ -414,9 +414,15 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             auto * wv     = per_layer_mix ? layer.dflash_wv_ctx : layer.wv;
             auto * k_norm = per_layer_mix ? layer.dflash_attn_k_ctx_norm : layer.attn_k_norm;
 
-            auto * K = ggml_reshape_3d(ctx0, build_lora_mm(wk, cur, per_layer_mix ? nullptr : layer.wk_s), dim, heads, n_tokens);
-            auto * V = wv ? ggml_reshape_3d(ctx0, build_lora_mm(wv, cur, per_layer_mix ? nullptr : layer.wv_s), dim, heads, n_tokens)
-                          : ggml_rms_norm(ctx0, K, hparams.f_norm_rms_eps);
+            auto * Kproj = build_lora_mm(wk, cur, per_layer_mix ? nullptr : layer.wk_s);
+            auto * Vproj = wv ? build_lora_mm(wv, cur, per_layer_mix ? nullptr : layer.wv_s) : nullptr;
+            ggml_build_forward_expand(gf, Kproj);
+            if (Vproj) {
+                ggml_build_forward_expand(gf, Vproj);
+            }
+            auto * K = ggml_reshape_3d(ctx0, Kproj, dim, heads, n_tokens);
+            auto * V = Vproj ? ggml_reshape_3d(ctx0, Vproj, dim, heads, n_tokens)
+                             : ggml_rms_norm(ctx0, K, hparams.f_norm_rms_eps);
             if (k_norm) {
                 K = build_norm(K, k_norm, nullptr, LLM_NORM_RMS, il);
             }
@@ -443,6 +449,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
     auto * embeddings = model.tok_embd ? model.tok_embd : target->tok_embd;
     auto * output     = model.output   ? model.output   : target->output;
+    auto * output_s   = model.output   ? model.output_s : (target ? target->output_s : nullptr);
 
     auto tokens = std::make_unique<llm_graph_input_embd>(n_embd);
     tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -483,10 +490,18 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             norm = build_dflash2_conv(*this, norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
         }
 
-        auto * Q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, norm, layer.wq_s), dim, heads, n_tokens);
-        auto * K = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, norm, layer.wk_s), dim, kv_heads, n_tokens);
-        auto * V = layer.wv
-                ? ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, norm, layer.wv_s), dim, kv_heads, n_tokens)
+        auto * Qproj = build_lora_mm(layer.wq, norm, layer.wq_s);
+        auto * Kproj = build_lora_mm(layer.wk, norm, layer.wk_s);
+        auto * Vproj = layer.wv ? build_lora_mm(layer.wv, norm, layer.wv_s) : nullptr;
+        ggml_build_forward_expand(gf, Qproj);
+        ggml_build_forward_expand(gf, Kproj);
+        if (Vproj) {
+            ggml_build_forward_expand(gf, Vproj);
+        }
+        auto * Q = ggml_reshape_3d(ctx0, Qproj, dim, heads, n_tokens);
+        auto * K = ggml_reshape_3d(ctx0, Kproj, dim, kv_heads, n_tokens);
+        auto * V = Vproj
+                ? ggml_reshape_3d(ctx0, Vproj, dim, kv_heads, n_tokens)
                 : ggml_rms_norm(ctx0, K, hparams.f_norm_rms_eps);
         if (layer.attn_q_norm) {
             Q = build_norm(Q, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -561,7 +576,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         }
     }
     auto * head_hidden = x;
-    x = build_lora_mm(output, x);
+    x = build_lora_mm(output, x, output_s);
     if (!model.d2t && x->ne[0] > model.vocab.n_tokens()) {
         x = ggml_cont(ctx0, ggml_view_2d(ctx0, x, model.vocab.n_tokens(), x->ne[1], x->nb[1], 0));
     }
