@@ -245,6 +245,9 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
     float * get_embeddings_layer_inp(uint32_t lid);
+    void    set_embeddings_layer_inp_device(const int32_t * taps, uint32_t n_taps);
+    bool    has_embeddings_layer_inp_dev() const { return embd_layer_inp_dev_valid; }
+    int32_t decode_with_layer_inp_dev(llama_context & src_ctx, const llama_batch & batch_inp, const int32_t * rows, int32_t n_rows);
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -634,6 +637,20 @@ private:
 
     // Per-layer target hidden states, including the final layer output at index n_layer.
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    // Optional GPU-resident interleaved layer inputs [n_tokens, n_taps, n_embd] for zero-copy
+    // cross-context speculative ingestion (avoids D2H -> CPU memcpy -> H2D PCIe round-trip).
+    std::vector<int32_t>    embd_layer_inp_dev_taps;
+    ggml_backend_buffer_t   embd_layer_inp_dev_buf = nullptr;
+    size_t                  embd_layer_inp_dev_cap_rows = 0;
+    size_t                  embd_layer_inp_dev_n_rows = 0;
+    int                     embd_layer_inp_dev_device = -1;
+    bool                    embd_layer_inp_dev_valid = false;
+    bool                    embd_layer_inp_host_valid = true;
+    uint32_t                embd_layer_inp_cur_batch_tokens = 0;
+    void *                  embd_layer_inp_ready_event = nullptr;
+    void *                  embd_layer_inp_consumed_event = nullptr;
+    const void *            embd_layer_inp_ops = nullptr;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

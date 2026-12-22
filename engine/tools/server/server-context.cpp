@@ -5585,6 +5585,10 @@ private:
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
             }
 
+            // Launch any pending GDN speculative rollback replays asynchronously on Target's stream
+            // so they overlap with the drafter's next pass on its separate stream.
+            llama_memory_flush_replay(llama_get_memory(ctx));
+
             // Transition prompt-finishing slots into decode phase after all slots in this batch
             // (including concurrent speculative slots) have read logits and flushed SSE tokens.
             for (server_slot * slot : prefill_done_slots) {

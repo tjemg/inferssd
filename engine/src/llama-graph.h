@@ -209,6 +209,8 @@ protected:
 
 using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 
+bool llama_try_set_input_embd_dev(const llama_ubatch * ubatch, ggml_tensor * embd, int64_t n_tokens, int64_t n_embd);
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}

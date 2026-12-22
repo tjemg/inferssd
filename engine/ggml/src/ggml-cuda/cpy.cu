@@ -11,6 +11,35 @@ const int CUDA_CPY_TILE_DIM_2D = 16; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
 
+static __global__ void cpy_scalar_f32_f16_vec4(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne4,
+        const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 ne10_fd, const uint3 ne11_fd, const uint3 ne12_fd,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne4) {
+        return;
+    }
+    const uint2 d00 = fast_div_modulo(i, ne00_fd);
+    const uint2 d01 = fast_div_modulo(d00.x, ne01_fd);
+    const uint2 d02 = fast_div_modulo(d01.x, ne02_fd);
+    const int64_t x_offset = (int64_t) d00.y * 16 + (int64_t) d01.y * nb01 + (int64_t) d02.y * nb02 + (int64_t) d02.x * nb03;
+
+    const uint2 d10 = fast_div_modulo(i, ne10_fd);
+    const uint2 d11 = fast_div_modulo(d10.x, ne11_fd);
+    const uint2 d12 = fast_div_modulo(d11.x, ne12_fd);
+    const int64_t dst_offset = (int64_t) d10.y * 8 + (int64_t) d11.y * nb11 + (int64_t) d12.y * nb12 + (int64_t) d12.x * nb13;
+
+    const float4 v = *reinterpret_cast<const float4 *>(cx + x_offset);
+    half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+    half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out.y = *reinterpret_cast<const uint32_t *>(&h1);
+    *reinterpret_cast<uint2 *>(cdst + dst_offset) = out;
+}
+
 static __global__ void cpy_scalar_f32_vec4(
         const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne4,
         const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
@@ -272,6 +301,30 @@ static void ggml_cpy_scalar_cuda(
         cpy_scalar_transpose<dst_t><<<dimGrid, dimBlock, 0, stream>>>
             (cx, cdst, ne, ne00n, ne01n, ne02n, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
     } else {
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
+            const bool aligned_vec4 = (ne > 0) && (ne <= ((int64_t) UINT_MAX) * 4) &&
+                (nb00 == (int64_t) sizeof(float)) && (nb10 == (int64_t) sizeof(half)) &&
+                ((ne00 & 3) == 0) && ((ne10 & 3) == 0) &&
+                (((uintptr_t) cx & 15) == 0) && (((uintptr_t) cdst & 7) == 0) &&
+                ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0) &&
+                ((nb11 & 7) == 0) && ((nb12 & 7) == 0) && ((nb13 & 7) == 0);
+            if (aligned_vec4) {
+                const uint32_t ne4 = (uint32_t) (ne / 4);
+                constexpr uint32_t vec_block = 256u;
+                const uint32_t num_blocks = (ne4 + vec_block - 1u) / vec_block;
+                cpy_scalar_f32_f16_vec4<<<num_blocks, vec_block, 0, stream>>>(
+                    cx, cdst, ne4,
+                    init_fastdiv_values((uint32_t) (ne00 / 4)),
+                    init_fastdiv_values((uint32_t) ne01),
+                    init_fastdiv_values((uint32_t) ne02),
+                    nb01, nb02, nb03,
+                    init_fastdiv_values((uint32_t) (ne10 / 4)),
+                    init_fastdiv_values((uint32_t) ne11),
+                    init_fastdiv_values((uint32_t) ne12),
+                    nb11, nb12, nb13);
+                return;
+            }
+        }
         if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, float>) {
             const bool aligned_vec4 = (ne > 0) && (ne <= ((int64_t) UINT_MAX) * 4) &&
                 (nb00 == (int64_t) sizeof(float)) && (nb10 == (int64_t) sizeof(float)) &&

@@ -312,7 +312,11 @@ llama_context::llama_context(
     // An SSD context's prompt graph holds the outputs the request asks for, not one a token: with routed experts or
     // without.
     cpu_prefill_output_sizing_enabled = ssd_runtime != nullptr;
-    if (cpu_prefill_output_sizing_enabled) { sched_reserve_n_outputs = cparams.n_seq_max; }
+    if (cpu_prefill_output_sizing_enabled) {
+        sched_reserve_n_outputs = (!cpu_sink_enabled && cparams.n_seq_max > 1)
+            ? std::min<uint32_t>(cparams.n_ubatch, cparams.n_seq_max * 8u)
+            : cparams.n_seq_max;
+    }
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
@@ -863,7 +867,8 @@ llama_context::llama_context(
 
         // Nothing is cached yet: the first reserve covers one ubatch of positions and
         // grows with the context (decode) or is sized per request (actual-shape prefill).
-        reserve_horizon_min = std::max<uint32_t>(1, std::min(cparams.n_ubatch, cparams.n_ctx));
+        const uint32_t gpu_horizon_floor = (!cpu_sink_enabled && cparams.n_ctx >= 2048u) ? 2048u : 1u;
+        reserve_horizon_min = std::max<uint32_t>(gpu_horizon_floor, std::min(cparams.n_ubatch, cparams.n_ctx));
         sched_reserve_n_ctx = reserve_horizon_bucket(1);
         // Where each prompt reserves its own graph (actual-shape prefill), the context starts as a request leaves
         // it (moe_prefill_phase_workspace): the graph for one token, the configured ubatch kept as the prompt graphs'
@@ -1109,6 +1114,87 @@ llama_context::llama_context(
     }
 }
 
+struct llama_cuda_layer_inp_ops_v1 {
+    bool (*interleave_f32)(
+        ggml_backend_t backend, void * dst_dev, const void * const * src_devs,
+        int n_taps, int n_tokens, int hidden, const int32_t * batch_idx_host,
+        int row_offset, void * wait_consumed_event, void ** ready_event_io);
+    bool (*gather_f32)(
+        ggml_backend_t dst_backend, void * dst_dev, const void * src_dev,
+        void * wait_ready_event, int row_elems, const int32_t * rows_host,
+        int n_rows, void ** consumed_event_io);
+    void (*destroy_event)(int device, void * ev);
+    int  (*backend_device)(ggml_backend_t backend);
+};
+
+static const llama_cuda_layer_inp_ops_v1 * llama_get_cuda_layer_inp_ops(ggml_backend_t backend) {
+    if (!backend) { return nullptr; }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (!dev) { return nullptr; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) { return nullptr; }
+    using get_fn_t = const llama_cuda_layer_inp_ops_v1 * (*)();
+    auto fn = (get_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_layer_inp_ops_v1");
+    return fn ? fn() : nullptr;
+}
+
+struct llama_dev_embd_copy_ctx {
+    const llama_cuda_layer_inp_ops_v1 * ops = nullptr;
+    ggml_backend_t                      dst_backend = nullptr;
+    int                                 src_device = -1;
+    const void *                        src_dev = nullptr;
+    void *                              wait_ready_event = nullptr;
+    void **                             consumed_event_io = nullptr;
+    const int32_t *                     rows = nullptr;
+    int32_t                             n_rows = 0;
+    int32_t                             row_elems = 0;
+    int32_t                             seq_offset = 0;
+    bool                                used = false;
+};
+
+static thread_local llama_dev_embd_copy_ctx * g_tls_dev_embd_copy = nullptr;
+
+bool llama_try_set_input_embd_dev(const llama_ubatch * ubatch, ggml_tensor * embd, int64_t n_tokens, int64_t n_embd) {
+    llama_dev_embd_copy_ctx * dc = g_tls_dev_embd_copy;
+    if (!dc || !dc->ops || !dc->dst_backend || !dc->src_dev || !embd || !embd->data || !embd->buffer) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_host(embd->buffer)) {
+        return false;
+    }
+    if (n_tokens <= 0 || n_tokens > 128 || n_embd != (int64_t) dc->row_elems) {
+        return false;
+    }
+    if (dc->ops->backend_device(dc->dst_backend) != dc->src_device) {
+        return false;
+    }
+    int32_t mapped_rows[128];
+    const int32_t * gather_rows = dc->rows;
+    if (ubatch && ubatch->batch_idx != nullptr) {
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t bi = ubatch->batch_idx[i];
+            if (bi < 0 || bi >= dc->n_rows) {
+                return false;
+            }
+            mapped_rows[i] = dc->rows[bi];
+        }
+        gather_rows = mapped_rows;
+    } else {
+        if (dc->seq_offset + n_tokens > (int64_t) dc->n_rows) {
+            return false;
+        }
+        gather_rows = dc->rows + dc->seq_offset;
+        dc->seq_offset += (int32_t) n_tokens;
+    }
+    if (dc->ops->gather_f32(
+            dc->dst_backend, embd->data, dc->src_dev, dc->wait_ready_event,
+            dc->row_elems, gather_rows, (int) n_tokens, dc->consumed_event_io)) {
+        dc->used = true;
+        return true;
+    }
+    return false;
+}
+
 llama_context::~llama_context() {
     {
         ggml_backend_sched_ssd_copy_stats now = {};
@@ -1125,6 +1211,21 @@ llama_context::~llama_context() {
     }
     if (ple_warmer) {
         ple_warmer->stop();
+    }
+    if (embd_layer_inp_ops != nullptr) {
+        const auto * ops = (const llama_cuda_layer_inp_ops_v1 *) embd_layer_inp_ops;
+        if (embd_layer_inp_ready_event) {
+            ops->destroy_event(embd_layer_inp_dev_device, embd_layer_inp_ready_event);
+            embd_layer_inp_ready_event = nullptr;
+        }
+        if (embd_layer_inp_consumed_event) {
+            ops->destroy_event(embd_layer_inp_dev_device, embd_layer_inp_consumed_event);
+            embd_layer_inp_consumed_event = nullptr;
+        }
+    }
+    if (embd_layer_inp_dev_buf != nullptr) {
+        ggml_backend_buffer_free(embd_layer_inp_dev_buf);
+        embd_layer_inp_dev_buf = nullptr;
     }
     if (ssd_runtime && ssd_runtime->host) {
         (void) ssd_runtime->host->set_page_cache_held(0);
@@ -4124,6 +4225,43 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
 
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
+    if (embd_layer_inp_dev_valid && !embd_layer_inp_host_valid &&
+        embd_layer_inp_dev_buf != nullptr && embd_layer_inp_dev_n_rows > 0 &&
+        !embd_layer_inp_dev_taps.empty()) {
+        // Materialize host layer-input buffers lazily if a caller falls back to the host API
+        // after extract_layer_inputs() took the GPU-resident fast path.
+        const size_t n_taps = embd_layer_inp_dev_taps.size();
+        const size_t hidden = (size_t) model.hparams.n_embd;
+        const size_t n_rows = embd_layer_inp_dev_n_rows;
+        const size_t total_floats = n_rows * n_taps * hidden;
+        std::vector<float> interleaved(total_floats);
+        ggml_tensor tmp = {};
+        tmp.type   = GGML_TYPE_F32;
+        tmp.ne[0]  = (int64_t) total_floats;
+        tmp.ne[1]  = 1;
+        tmp.ne[2]  = 1;
+        tmp.ne[3]  = 1;
+        tmp.nb[0]  = sizeof(float);
+        tmp.nb[1]  = total_floats * sizeof(float);
+        tmp.nb[2]  = tmp.nb[1];
+        tmp.nb[3]  = tmp.nb[1];
+        tmp.buffer = embd_layer_inp_dev_buf;
+        tmp.data   = ggml_backend_buffer_get_base(embd_layer_inp_dev_buf);
+        ggml_backend_tensor_get(&tmp, interleaved.data(), 0, total_floats * sizeof(float));
+        for (size_t r = 0; r < n_rows; ++r) {
+            for (size_t j = 0; j < n_taps; ++j) {
+                const uint32_t il = (uint32_t) embd_layer_inp_dev_taps[j];
+                if (il < embd_layer_inp.size() && embd_layer_inp[il].has_data() &&
+                    (r + 1) * hidden <= embd_layer_inp[il].size) {
+                    std::memcpy(
+                        embd_layer_inp[il].data + r * hidden,
+                        interleaved.data() + (r * n_taps + j) * hidden,
+                        hidden * sizeof(float));
+                }
+            }
+        }
+        embd_layer_inp_host_valid = true;
+    }
     return embd_layer_inp[lid].data;
 }
 
@@ -4349,6 +4487,58 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     GGML_ASSERT(lid < cparams.embeddings_layer_inp.size());
     cparams.embeddings_layer_inp[lid] = enable;
     sched_need_reserve = true;
+}
+
+void llama_context::set_embeddings_layer_inp_device(const int32_t * taps, uint32_t n_taps) {
+    embd_layer_inp_dev_taps.clear();
+    embd_layer_inp_dev_valid = false;
+    if (taps && n_taps > 0 && n_taps <= 8) {
+        embd_layer_inp_dev_taps.assign(taps, taps + n_taps);
+    }
+}
+
+int32_t llama_context::decode_with_layer_inp_dev(
+        llama_context & src_ctx, const llama_batch & batch_inp, const int32_t * rows, int32_t n_rows) {
+    if (!src_ctx.embd_layer_inp_dev_valid || !src_ctx.embd_layer_inp_dev_buf ||
+        !src_ctx.embd_layer_inp_ops || !rows || n_rows <= 0 || n_rows > 128 ||
+        n_rows != batch_inp.n_tokens) {
+        return -100;
+    }
+    for (int32_t i = 0; i < n_rows; ++i) {
+        if (rows[i] < 0 || (size_t) rows[i] >= src_ctx.embd_layer_inp_dev_n_rows) {
+            return -100;
+        }
+    }
+    ggml_backend_t dst_gpu = nullptr;
+    for (auto & b : backends) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            dst_gpu = b.get();
+            break;
+        }
+    }
+    const auto * ops = (const llama_cuda_layer_inp_ops_v1 *) src_ctx.embd_layer_inp_ops;
+    if (!dst_gpu || ops->backend_device(dst_gpu) != src_ctx.embd_layer_inp_dev_device) {
+        return -100;
+    }
+
+    llama_dev_embd_copy_ctx dc = {};
+    dc.ops               = ops;
+    dc.dst_backend       = dst_gpu;
+    dc.src_device        = src_ctx.embd_layer_inp_dev_device;
+    dc.src_dev           = ggml_backend_buffer_get_base(src_ctx.embd_layer_inp_dev_buf);
+    dc.wait_ready_event  = src_ctx.embd_layer_inp_ready_event;
+    dc.consumed_event_io = &src_ctx.embd_layer_inp_consumed_event;
+    dc.rows              = rows;
+    dc.n_rows            = n_rows;
+    dc.row_elems         = (int32_t) (src_ctx.model.hparams.n_embd * src_ctx.embd_layer_inp_dev_taps.size());
+
+    struct guard_t {
+        llama_dev_embd_copy_ctx * prev;
+        ~guard_t() { g_tls_dev_embd_copy = prev; }
+    } guard{ g_tls_dev_embd_copy };
+    g_tls_dev_embd_copy = &dc;
+
+    return decode(batch_inp);
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -5144,6 +5334,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
 int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass) {
     GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
+    embd_layer_inp_dev_valid = false;
+    embd_layer_inp_host_valid = true;
+    embd_layer_inp_dev_n_rows = 0;
+    embd_layer_inp_cur_batch_tokens = (uint32_t) std::max<int32_t>(0, batch_inp.n_tokens);
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -6089,6 +6283,87 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
 void llama_context::extract_layer_inputs(
         const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset) {
     const size_t n_tokens = ubatch.n_tokens;
+
+    // Fast path for <= 128-token batches (all speculative decode/verify steps): keep tapped
+    // layer inputs on GPU in interleaved [token, tap, hidden] layout so a co-resident CUDA
+    // drafter can ingest them directly via async D2D with zero PCIe round-trip or CPU memcpy.
+    if (!embd_layer_inp_dev_taps.empty() &&
+        embd_layer_inp_cur_batch_tokens > 0 && embd_layer_inp_cur_batch_tokens <= 128 &&
+        n_tokens > 0 && token_offset + n_tokens <= 128) {
+        const size_t n_taps = embd_layer_inp_dev_taps.size();
+        const void * src_devs[8] = {};
+        ggml_backend_t shared_backend = nullptr;
+        bool ok = (n_taps <= 8 && (model.hparams.n_embd & 3) == 0);
+        for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size() && ok; ++il) {
+            if (!cparams.embeddings_layer_inp[il]) { continue; }
+            if (std::find(embd_layer_inp_dev_taps.begin(), embd_layer_inp_dev_taps.end(), (int32_t) il) ==
+                embd_layer_inp_dev_taps.end()) {
+                ok = false;
+            }
+        }
+        for (size_t j = 0; j < n_taps && ok; ++j) {
+            const int32_t il = embd_layer_inp_dev_taps[j];
+            if (il < 0 || (size_t) il >= cparams.embeddings_layer_inp.size() || !cparams.embeddings_layer_inp[il]) {
+                ok = false;
+                break;
+            }
+            ggml_tensor * tensor = res->get_layer_inp(il);
+            if (!tensor || !tensor->data || tensor->type != GGML_TYPE_F32 ||
+                ggml_nbytes(tensor) != n_tokens * (size_t) model.hparams.n_embd * sizeof(float)) {
+                ok = false;
+                break;
+            }
+            ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), tensor);
+            if (!b || (shared_backend && b != shared_backend)) {
+                ok = false;
+                break;
+            }
+            shared_backend = b;
+            src_devs[j] = tensor->data;
+        }
+        if (ok && shared_backend) {
+            const auto * ops = llama_get_cuda_layer_inp_ops(shared_backend);
+            const int dev_id = ops ? ops->backend_device(shared_backend) : -1;
+            if (ops && dev_id >= 0) {
+                size_t req_rows = token_offset + n_tokens;
+                if (ubatch.batch_idx != nullptr) {
+                    for (size_t t = 0; t < n_tokens; ++t) {
+                        if (ubatch.batch_idx[t] < 0) { ok = false; break; }
+                        req_rows = std::max(req_rows, (size_t) ubatch.batch_idx[t] + 1);
+                    }
+                }
+                if (ok && req_rows <= 128) {
+                    const size_t cap_rows = 128;
+                    if (!embd_layer_inp_dev_buf || embd_layer_inp_dev_cap_rows < cap_rows ||
+                        embd_layer_inp_dev_device != dev_id) {
+                        if (embd_layer_inp_dev_buf) {
+                            ggml_backend_buffer_free(embd_layer_inp_dev_buf);
+                            embd_layer_inp_dev_buf = nullptr;
+                        }
+                        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(shared_backend);
+                        const size_t bytes = cap_rows * n_taps * (size_t) model.hparams.n_embd * sizeof(float);
+                        embd_layer_inp_dev_buf = ggml_backend_buft_alloc_buffer(buft, bytes);
+                        embd_layer_inp_dev_cap_rows = embd_layer_inp_dev_buf ? cap_rows : 0;
+                        embd_layer_inp_dev_device = dev_id;
+                        embd_layer_inp_ops = ops;
+                    }
+                    if (embd_layer_inp_dev_buf &&
+                        ops->interleave_f32(
+                            shared_backend,
+                            ggml_backend_buffer_get_base(embd_layer_inp_dev_buf),
+                            src_devs, (int) n_taps, (int) n_tokens, (int) model.hparams.n_embd,
+                            ubatch.batch_idx, (int) token_offset,
+                            embd_layer_inp_consumed_event, &embd_layer_inp_ready_event)) {
+                        embd_layer_inp_dev_valid = true;
+                        embd_layer_inp_host_valid = false;
+                        embd_layer_inp_dev_n_rows = std::max(embd_layer_inp_dev_n_rows, req_rows);
+                        return;
+                    }
+                }
+            }
+        }
+        embd_layer_inp_dev_valid = false;
+    }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -7772,6 +8047,18 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer;
         if (ubatch.n_tokens < 32 || full_offload) {
+            if (il != -1 && strcmp(name, "inp_embd_dev") == 0) {
+                const auto & dev_layer = model.dev_layer(il);
+                if (dev_layer && ggml_backend_dev_type(dev_layer) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    for (const auto & backend : backends) {
+                        if (ggml_backend_get_device(backend.get()) == dev_layer) {
+                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            break;
+                        }
+                    }
+                }
+            }
+
             if (il != -1 && strcmp(name, "norm") == 0) {
                 const auto & dev_layer = model.dev_layer(il);
                 for (const auto & backend : backends) {
@@ -9070,6 +9357,26 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     return ctx->get_embeddings_layer_inp(lid);
 }
 
+void llama_set_embeddings_layer_inp_device(llama_context * ctx, const int32_t * taps, uint32_t n_taps) {
+    ctx->set_embeddings_layer_inp_device(taps, n_taps);
+}
+
+bool llama_has_embeddings_layer_inp_dev(const llama_context * ctx) {
+    return ctx && ctx->has_embeddings_layer_inp_dev();
+}
+
+int32_t llama_decode_with_layer_inp_dev(
+        llama_context * dst_ctx,
+        llama_context * src_ctx,
+        llama_batch     batch,
+        const int32_t * rows,
+        int32_t         n_rows) {
+    if (!dst_ctx || !src_ctx) {
+        return -100;
+    }
+    return dst_ctx->decode_with_layer_inp_dev(*src_ctx, batch, rows, n_rows);
+}
+
 llama_context * llama_get_ctx_other(llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
@@ -9167,6 +9474,10 @@ int32_t llama_set_adapter_cvec(
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
+}
+
+void llama_memory_flush_replay(llama_memory_t mem) {
+    if (mem) { mem->flush_async_replay(); }
 }
 
 void llama_memory_clear(llama_memory_t mem, bool data) {

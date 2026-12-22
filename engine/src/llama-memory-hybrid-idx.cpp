@@ -630,7 +630,7 @@ namespace {
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool, uint32_t n_seq_max = 1u) {
     const uint32_t align = (n_seq_max > 2u)
-        ? std::min<uint32_t>(256u, 64u * ((n_seq_max + 1u) / 2u))
+        ? std::min<uint32_t>(1024u, 128u * n_seq_max)
         : 64u;
     return std::max<uint32_t>(align, GGML_PAD(n_pool + 1, align));
 }

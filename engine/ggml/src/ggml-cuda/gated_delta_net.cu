@@ -267,6 +267,157 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+// High-MLP 4-column-per-warp Gated Delta Net kernel for S_v == 128, !KDA, !planes_t.
+// Processes 4 state columns per warp (16 cols/CTA), cutting q/k/g/beta global reads & expf 4x,
+// and stages s_prev_q8 into shared memory to emit 100% coalesced 32-bit streaming stores (zero byte stores).
+static __global__ void __launch_bounds__(128, 4)
+gated_delta_net_cuda_128_4col(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float *       __restrict__ dst,
+        int64_t       H,
+        int64_t       n_tokens,
+        int64_t       t_begin,
+        int64_t       t_end,
+        int64_t       n_seqs,
+        int64_t       sq1,
+        int64_t       sq2,
+        int64_t       sq3,
+        int64_t       sv1,
+        int64_t       sv2,
+        int64_t       sv3,
+        int64_t       sb1,
+        int64_t       sb2,
+        int64_t       sb3,
+        const uint3   neqk1_magic,
+        const uint3   rq3_magic,
+        float         scale,
+        block_q8_0 *  __restrict__ s_prev_q8,
+        float *       __restrict__ state_dst) {
+    constexpr int S_v = 128;
+    constexpr int COLS = 4;
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      warp_id  = threadIdx.y;
+    const int      col0     = (blockIdx.z * blockDim.y + warp_id) * COLS;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float *       attn_data        = dst + (sequence * n_tokens * H + h_idx) * S_v + t_begin * S_v * H;
+    const int64_t state_offset     = (sequence * H + h_idx) * S_v * S_v;
+    float *       state_out_v      = (state_dst != nullptr && t_end == n_tokens)
+                                         ? (state_dst + state_offset)
+                                         : (dst + attn_score_elems + state_offset);
+    const float * state_in_v       = curr_state + state_offset;
+
+    float4 s4[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        s4[c] = __ldcs(reinterpret_cast<const float4 *>(state_in_v + (col0 + c) * S_v) + lane);
+    }
+
+    if (s_prev_q8 != nullptr && t_begin == 0) {
+        // 4 columns * 4 blocks/col * 34 bytes/block = 544 bytes = 136 uint32_t per warp (16B aligned).
+        __shared__ uint32_t smem_q8[4][136];
+        uint8_t * warp_bytes = reinterpret_cast<uint8_t *>(smem_q8[warp_id]);
+        const int blk = lane >> 3;
+        const int sub = lane & 7;
+        const int base = sub << 2;
+
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            float amax = fmaxf(fmaxf(fabsf(s4[c].x), fabsf(s4[c].y)), fmaxf(fabsf(s4[c].z), fabsf(s4[c].w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 8));
+            const float d     = amax / 127.0f;
+            const float inv_d = d != 0.0f ? (127.0f / amax) : 0.0f;
+            uint8_t * blk_ptr = warp_bytes + (c * 4 + blk) * 34;
+            if (sub == 0) {
+                const half dh = __float2half(d);
+                uint16_t dbits;
+                memcpy(&dbits, &dh, sizeof(uint16_t));
+                blk_ptr[0] = (uint8_t) (dbits & 0xffu);
+                blk_ptr[1] = (uint8_t) (dbits >> 8);
+            }
+            blk_ptr[2 + base + 0] = (uint8_t) (int8_t) lrintf(s4[c].x * inv_d);
+            blk_ptr[2 + base + 1] = (uint8_t) (int8_t) lrintf(s4[c].y * inv_d);
+            blk_ptr[2 + base + 2] = (uint8_t) (int8_t) lrintf(s4[c].z * inv_d);
+            blk_ptr[2 + base + 3] = (uint8_t) (int8_t) lrintf(s4[c].w * inv_d);
+        }
+        __syncwarp();
+        uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(s_prev_q8 + ((state_offset + col0 * S_v) >> 5));
+#pragma unroll
+        for (int w = lane; w < 136; w += 32) {
+            __stcs(dst_u32 + w, smem_q8[warp_id][w]);
+        }
+    }
+
+    for (int t = (int) t_begin; t < (int) t_end; ++t) {
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float beta_val = beta[gb_offset];
+        const float g_val    = expf(g[gb_offset]);
+
+        const float4 k4 = reinterpret_cast<const float4 *>(k_t)[lane];
+        const float4 q4 = reinterpret_cast<const float4 *>(q_t)[lane];
+
+        const float4 v4 = reinterpret_cast<const float4 *>(v_t + col0)[0];
+        const float v_vals[4] = { v4.x, v4.y, v4.z, v4.w };
+
+        float kv[4];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            kv[c] = fmaf(s4[c].x, k4.x, fmaf(s4[c].y, k4.y, fmaf(s4[c].z, k4.z, s4[c].w * k4.w)));
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            kv[0] += __shfl_xor_sync(0xffffffffu, kv[0], off, 32);
+            kv[1] += __shfl_xor_sync(0xffffffffu, kv[1], off, 32);
+            kv[2] += __shfl_xor_sync(0xffffffffu, kv[2], off, 32);
+            kv[3] += __shfl_xor_sync(0xffffffffu, kv[3], off, 32);
+        }
+
+        float ap[4];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const float delta = (v_vals[c] - g_val * kv[c]) * beta_val;
+            s4[c].x = fmaf(g_val, s4[c].x, k4.x * delta);
+            s4[c].y = fmaf(g_val, s4[c].y, k4.y * delta);
+            s4[c].z = fmaf(g_val, s4[c].z, k4.z * delta);
+            s4[c].w = fmaf(g_val, s4[c].w, k4.w * delta);
+            ap[c] = fmaf(s4[c].x, q4.x, fmaf(s4[c].y, q4.y, fmaf(s4[c].z, q4.z, s4[c].w * q4.w)));
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ap[0] += __shfl_xor_sync(0xffffffffu, ap[0], off, 32);
+            ap[1] += __shfl_xor_sync(0xffffffffu, ap[1], off, 32);
+            ap[2] += __shfl_xor_sync(0xffffffffu, ap[2], off, 32);
+            ap[3] += __shfl_xor_sync(0xffffffffu, ap[3], off, 32);
+        }
+        if (lane == 0) {
+            reinterpret_cast<float4 *>(attn_data + col0)[0] =
+                make_float4(ap[0] * scale, ap[1] * scale, ap[2] * scale, ap[3] * scale);
+        }
+        attn_data += S_v * H;
+    }
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        __stcs(reinterpret_cast<float4 *>(state_out_v + (col0 + c) * S_v) + lane, s4[c]);
+    }
+}
+
 template <bool KDA, bool planes_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -320,6 +471,25 @@ static void launch_gated_delta_net(
                 break;
             }
             case 128: {
+                if constexpr (!KDA && !planes_t) {
+                    const float * state_out_check = (state_dst_d != nullptr && t1 == n_tokens)
+                        ? state_dst_d
+                        : (dst_d + 128 * H * n_tokens * n_seqs);
+                    const bool fast_aligned = (warp_size == 32) &&
+                        ((((uintptr_t) state_d | (uintptr_t) q_d | (uintptr_t) k_d |
+                           (uintptr_t) dst_d | (uintptr_t) state_out_check) & 15u) == 0u) &&
+                        (s_prev_q8_d == nullptr || (((uintptr_t) s_prev_q8_d) & 3u) == 0u) &&
+                        (((sq1 | sq2 | sq3) & 3) == 0);
+                    if (fast_aligned) {
+                        const dim3 grid4(H, n_seqs, 128 / (num_warps * 4));
+                        gated_delta_net_cuda_128_4col<<<grid4, block_dims, 0, stream>>>(
+                            q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
+                            n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale,
+                            s_prev_q8_d, state_dst_d);
+                        break;
+                    }
+                }
                 gated_delta_net_cuda<128, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
@@ -398,6 +568,7 @@ void ggml_cuda_op_gated_delta_net_fused(
     const float scale = 1.0f / sqrtf((float) S_v);
 
     cudaStream_t stream = ctx.stream();
+    ggml_cuda_gdn_replay_register_stream(ctx.device, stream);
 
     // the state after each token into the planes, if given (ggml_gated_delta_net_planes)
     ggml_tensor * planes   = dst->src[6];
@@ -469,31 +640,39 @@ static __global__ void gdn_replay_s_kernel(
     constexpr int rows_per_lane = S_v / warp_size;
 
     const int lane   = threadIdx.x;
-    const int col    = (blockIdx.x % (S_v / 4)) * 4 + threadIdx.y;
-    const int h_idx  = blockIdx.x / (S_v / 4);
     const int s_idx  = blockIdx.y;
     const int l_idx  = blockIdx.z;
 
-    if (h_idx >= H_v || col >= S_v) { return; }
-
-    const int cell   = args->cell_ids[s_idx];
-    const int k_step = args->k_steps[s_idx];
-    if (k_step <= 0) { return; }
-
-    const int64_t state_stride = (int64_t) S_v * S_v * H_v;
-    const int64_t head_off     = (int64_t) cell * state_stride + (int64_t) h_idx * S_v * S_v + (int64_t) col * S_v;
-
     if constexpr (S_v == 128 && S_PREV_MODE == 2) {
+        // 4 columns per warp (16 cols per 4-warp CTA): 4x fewer CTAs, 4x fewer k/g/beta/expf loads!
+        constexpr int COLS = 4;
+        const int col_grp = blockIdx.x & 7; // S_v / 16 = 8 groups per head
+        const int h_idx   = blockIdx.x >> 3;
+        const int col0    = col_grp * 16 + threadIdx.y * COLS;
+        if (h_idx >= H_v || col0 >= S_v) { return; }
+
+        const int cell   = args->cell_ids[s_idx];
+        const int k_step = args->k_steps[s_idx];
+        if (k_step <= 0) { return; }
+
+        const int64_t state_stride = (int64_t) S_v * S_v * H_v;
+        const int64_t head_base    = (int64_t) cell * state_stride + (int64_t) h_idx * S_v * S_v;
         const int blk  = lane >> 3;
         const int sub  = lane & 7;
         const int base = sub << 2;
-        const block_q8_0 * sp = (const block_q8_0 *) args->s_prev[l_idx] + (head_off >> 5) + blk;
-        const float d = __half2float(sp->d);
-        float4 s4 = make_float4(
-            d * float(sp->qs[base + 0]),
-            d * float(sp->qs[base + 1]),
-            d * float(sp->qs[base + 2]),
-            d * float(sp->qs[base + 3]));
+
+        float4 s4[COLS];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const int64_t col_off = head_base + (int64_t) (col0 + c) * S_v;
+            const block_q8_0 * sp = (const block_q8_0 *) args->s_prev[l_idx] + (col_off >> 5) + blk;
+            const float d = __half2float(sp->d);
+            s4[c] = make_float4(
+                d * float(sp->qs[base + 0]),
+                d * float(sp->qs[base + 1]),
+                d * float(sp->qs[base + 2]),
+                d * float(sp->qs[base + 3]));
+        }
 
         const int k_dim  = H_k * S_v;
         const int v_dim  = H_v * S_v;
@@ -512,24 +691,54 @@ static __global__ void gdn_replay_s_kernel(
 
             const float g_val    = expf(gb_t[h_idx]);
             const float beta_val = gb_t[H_v + h_idx];
-            const float v_col    = __half2float(v_t[col]);
+            const half2 * v2p    = reinterpret_cast<const half2 *>(v_t + col0);
+            const float2 va      = __half22float2(v2p[0]);
+            const float2 vb      = __half22float2(v2p[1]);
+            const float v_vals[4] = { va.x, va.y, vb.x, vb.y };
 
             const half2 * k2p = reinterpret_cast<const half2 *>(k_t) + (lane << 1);
             const float2 ka   = __half22float2(k2p[0]);
             const float2 kb   = __half22float2(k2p[1]);
 
-            const float kv_shard  = fmaf(s4.x, ka.x, fmaf(s4.y, ka.y, fmaf(s4.z, kb.x, s4.w * kb.y)));
-            const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
-            const float delta_col = (v_col - g_val * kv_col) * beta_val;
-
-            s4.x = fmaf(g_val, s4.x, ka.x * delta_col);
-            s4.y = fmaf(g_val, s4.y, ka.y * delta_col);
-            s4.z = fmaf(g_val, s4.z, kb.x * delta_col);
-            s4.w = fmaf(g_val, s4.w, kb.y * delta_col);
+            float kv[4];
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                kv[c] = fmaf(s4[c].x, ka.x, fmaf(s4[c].y, ka.y, fmaf(s4[c].z, kb.x, s4[c].w * kb.y)));
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                kv[0] += __shfl_xor_sync(0xffffffffu, kv[0], off, 32);
+                kv[1] += __shfl_xor_sync(0xffffffffu, kv[1], off, 32);
+                kv[2] += __shfl_xor_sync(0xffffffffu, kv[2], off, 32);
+                kv[3] += __shfl_xor_sync(0xffffffffu, kv[3], off, 32);
+            }
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                const float delta = (v_vals[c] - g_val * kv[c]) * beta_val;
+                s4[c].x = fmaf(g_val, s4[c].x, ka.x * delta);
+                s4[c].y = fmaf(g_val, s4[c].y, ka.y * delta);
+                s4[c].z = fmaf(g_val, s4[c].z, kb.x * delta);
+                s4[c].w = fmaf(g_val, s4[c].w, kb.y * delta);
+            }
         }
-        reinterpret_cast<float4 *>(args->s_live[l_idx] + head_off)[lane] = s4;
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const int64_t col_off = head_base + (int64_t) (col0 + c) * S_v;
+            __stcs(reinterpret_cast<float4 *>(args->s_live[l_idx] + col_off) + lane, s4[c]);
+        }
         return;
     }
+
+    const int col    = (blockIdx.x % (S_v / 4)) * 4 + threadIdx.y;
+    const int h_idx  = blockIdx.x / (S_v / 4);
+    if (h_idx >= H_v || col >= S_v) { return; }
+
+    const int cell   = args->cell_ids[s_idx];
+    const int k_step = args->k_steps[s_idx];
+    if (k_step <= 0) { return; }
+
+    const int64_t state_stride = (int64_t) S_v * S_v * H_v;
+    const int64_t head_off     = (int64_t) cell * state_stride + (int64_t) h_idx * S_v * S_v + (int64_t) col * S_v;
 
     float s_shard[rows_per_lane];
     if constexpr (S_PREV_MODE == 2) {
@@ -665,6 +874,8 @@ struct gdn_replay_dev_state {
     bool                  args_in_flight[2] = { false, false };
     int                   ring_idx = 0;
     std::atomic<bool>     done_pending{false};
+    std::atomic<uintptr_t> min_state_addr{UINTPTR_MAX};
+    std::atomic<uintptr_t> max_state_addr{0};
 };
 
 static gdn_replay_dev_state g_gdn_replay_state[GGML_CUDA_MAX_DEVICES];
@@ -727,6 +938,30 @@ void ggml_cuda_gdn_replay_sync_host(int device) {
     st.done_pending.store(false, std::memory_order_release);
 }
 
+void ggml_cuda_gdn_replay_sync_if_overlaps(int device, const void * ptr, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !ptr || size == 0) { return; }
+    auto & st = g_gdn_replay_state[device];
+    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + size;
+    const uintptr_t s_lo = st.min_state_addr.load(std::memory_order_acquire);
+    const uintptr_t s_hi = st.max_state_addr.load(std::memory_order_acquire);
+    if (hi <= s_lo || lo >= s_hi) { return; }
+    CUDA_CHECK(cudaEventSynchronize(st.done_ev));
+    st.done_pending.store(false, std::memory_order_release);
+}
+
+void ggml_cuda_gdn_replay_sync_stream(int device, cudaStream_t stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return; }
+    auto & st = g_gdn_replay_state[device];
+    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
+    if (stream != nullptr && st.last_launch_stream != nullptr && stream != st.last_launch_stream) {
+        return;
+    }
+    CUDA_CHECK(cudaEventSynchronize(st.done_ev));
+    st.done_pending.store(false, std::memory_order_release);
+}
+
 bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params * p) {
     if (!p || p->n_layers <= 0 || p->n_seqs_replay <= 0 ||
             p->n_layers > GDN_REPLAY_MAX_LAYERS || p->n_seqs_replay > GDN_REPLAY_MAX_SEQS ||
@@ -781,7 +1016,8 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
     const dim3 s_block(32, 4, 1);
     const dim3 s_grid((unsigned) (p->H_v * (p->S_v / 4)), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
     if (p->s_prev_f16 == 2) {
-        gdn_replay_s_kernel<128, 2><<<s_grid, s_block, 0, stream>>>(
+        const dim3 s_grid_4col((unsigned) (p->H_v * (p->S_v / 16)), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
+        gdn_replay_s_kernel<128, 2><<<s_grid_4col, s_block, 0, stream>>>(
             st.d_args[slot], p->n_rs_seq, p->H_v, p->H_k);
     } else if (p->s_prev_f16 == 1) {
         gdn_replay_s_kernel<128, 1><<<s_grid, s_block, 0, stream>>>(
@@ -807,6 +1043,27 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
             st.d_args[slot], p->tiny_plane_stride);
     }
 
+    {
+        uintptr_t lo = UINTPTR_MAX;
+        uintptr_t hi = 0;
+        const size_t s_bytes = (size_t) p->S_v * (size_t) p->S_v * (size_t) p->H_v * sizeof(float) * (size_t) std::max(1, p->tiny_plane_stride);
+        const size_t r_bytes = (size_t) std::max(1, p->conv_cols * p->conv_channels) * sizeof(float) * (size_t) std::max(1, p->tiny_plane_stride);
+        auto track = [&](const void * ptr, size_t nb) {
+            if (!ptr || nb == 0) { return; }
+            const uintptr_t a = (uintptr_t) ptr;
+            if (a < lo) { lo = a; }
+            if (a + nb > hi) { hi = a + nb; }
+        };
+        for (int l = 0; l < p->n_layers; ++l) {
+            track(p->h_s_live[l], s_bytes);
+            track(p->h_r_live[l], r_bytes);
+        }
+        for (int t = 0; t < p->n_tiny_tensors; ++t) {
+            track(p->h_tiny_ptrs[t], p->h_tiny_row_bytes[t] * (size_t) std::max(1, p->tiny_plane_stride));
+        }
+        st.min_state_addr.store(lo, std::memory_order_release);
+        st.max_state_addr.store(hi, std::memory_order_release);
+    }
     CUDA_CHECK(cudaEventRecord(st.done_ev, stream));
     st.done_pending.store(true, std::memory_order_release);
 

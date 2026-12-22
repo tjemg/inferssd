@@ -198,6 +198,9 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
         const int64_t n_tokens = ubatch->n_tokens;
 
+        if (llama_try_set_input_embd_dev(ubatch, embd, n_tokens, n_embd)) {
+            return;
+        }
         ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 }

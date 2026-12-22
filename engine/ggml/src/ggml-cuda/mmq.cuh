@@ -4076,7 +4076,7 @@ template <ggml_type type, int mmq_x, bool need_check>
 #endif // defined(RDNA4) || defined(RDNA3) || defined(RDNA2) || defined(CDNA) || defined(GCN)
 #else
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 1)
+    __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), (mmq_x <= 16 ? 2 : 1))
 #else
     __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 2)
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
@@ -4551,6 +4551,8 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, nwarps*warp_size*sizeof(int));
 }
 
+#include "mmq-moe-fast.cuh"
+
 template <ggml_type type, int mmq_x>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -4617,13 +4619,55 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     GGML_ASSERT(!args.moe_reduce || use_active_moe);
 
     if (use_active_moe) {
-        ggml_cuda_pool & pool = ctx.pool(id);
-        ggml_cuda_pool_alloc<uint32_t> active_buf(pool, (size_t) args.ncols_dst + 2);
-        int32_t  * active_meta  = reinterpret_cast<int32_t *>(active_buf.ptr);
-        uint32_t * active_tiles = active_buf.ptr + 2;
+        const size_t active_need = (size_t) args.ncols_dst + 2;
+        auto & rc = ctx.mmq_reuse;
+        const bool can_cache_active =
+            ctx.curr_stream_no == 0 && rc.active_buf != nullptr && active_need <= rc.active_cap &&
+            rc.ids_valid && rc.ids_buf != nullptr && args.expert_bounds == rc.ids_buf + 2 * args.ncols_dst &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+            mmq_x == 8 && args.x_channel_ids == nullptr &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS || (type == GGML_TYPE_Q6_K && args.stride_row_x == 2));
 
-        mmq_build_active_moe_tiles_kernel<<<1, 256, 0, stream>>>(
-            args.expert_bounds, active_tiles, active_meta, (int) args.nchannels_y, mmq_x);
+        ggml_cuda_pool & pool = ctx.pool(id);
+        ggml_cuda_pool_alloc<uint32_t> active_buf_local(pool);
+        int32_t  * active_meta  = nullptr;
+        uint32_t * active_tiles = nullptr;
+        bool active_hit = false;
+
+        if (can_cache_active) {
+            active_meta  = reinterpret_cast<int32_t *>(rc.active_buf);
+            active_tiles = rc.active_buf + 2;
+            if (rc.active_valid && rc.active_bounds_ptr == args.expert_bounds &&
+                rc.active_n_experts == args.nchannels_y && rc.active_mmq_x == mmq_x) {
+                active_hit = true;
+            }
+        }
+        if (!active_hit) {
+            if (!can_cache_active) {
+                active_buf_local.alloc(active_need);
+                active_meta  = reinterpret_cast<int32_t *>(active_buf_local.ptr);
+                active_tiles = active_buf_local.ptr + 2;
+            }
+            mmq_build_active_moe_tiles_kernel<<<1, 256, 0, stream>>>(
+                args.expert_bounds, active_tiles, active_meta, (int) args.nchannels_y, mmq_x);
+            if (can_cache_active) {
+                rc.active_valid      = true;
+                rc.active_bounds_ptr = args.expert_bounds;
+                rc.active_n_experts  = args.nchannels_y;
+                rc.active_mmq_x      = mmq_x;
+            }
+        }
+
+        if (ggml_cuda_try_moe_fast_cpasync<type>(ctx, args, active_tiles, active_meta, mmq_x, cc, nsm, stream)) {
+            return;
+        }
+        if (can_cache_active) {
+            rc.active_valid = false;
+            if (active_hit) {
+                mmq_build_active_moe_tiles_kernel<<<1, 256, 0, stream>>>(
+                    args.expert_bounds, active_tiles, active_meta, (int) args.nchannels_y, mmq_x);
+            }
+        }
 
         const int64_t max_tiles = (int64_t) nty * args.ncols_dst;
         const int n_ctas = (int) std::min<int64_t>((int64_t) nsm * 2, max_tiles);
@@ -4749,7 +4793,9 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         // For sparse MoE MUL_MAT_ID with many experts, size mmq_x to expected tokens per expert
         // rather than total batch size so SM occupancy stays high and MMA lanes are not mostly padded.
         const int64_t avg_cols = (args.ncols_dst + args.nchannels_y - 1) / args.nchannels_y;
-        if (avg_cols <= 6) {
+        if (avg_cols <= 3) {
+            target_ncols = std::min<int64_t>(args.ncols_max, (int64_t) 8);
+        } else if (avg_cols <= 6) {
             target_ncols = std::min<int64_t>(args.ncols_max, (int64_t) 16);
         } else if (avg_cols <= 14) {
             target_ncols = std::min<int64_t>(args.ncols_max, (int64_t) 32);

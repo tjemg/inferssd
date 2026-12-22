@@ -128,6 +128,16 @@ LLAMA_API void llama_set_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid, bool value);
 LLAMA_API float * llama_get_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid);
+LLAMA_API void llama_set_embeddings_layer_inp_device(
+        struct llama_context * ctx, const int32_t * taps, uint32_t n_taps);
+LLAMA_API bool llama_has_embeddings_layer_inp_dev(
+        const struct llama_context * ctx);
+LLAMA_API int32_t llama_decode_with_layer_inp_dev(
+        struct llama_context * dst_ctx,
+        struct llama_context * src_ctx,
+        struct llama_batch     batch,
+        const int32_t        * rows,
+        int32_t                n_rows);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
@@ -152,3 +162,6 @@ LLAMA_API bool     llama_state_seq_can_keep_at(const struct llama_context * ctx)
 
 // Reserve its checkpoint buffer without replacing the state held for a previous batch.
 LLAMA_API bool     llama_state_seq_prepare_keep(struct llama_context * ctx, llama_seq_id seq_id);
+
+// Asynchronously launch any pending speculative rollback replay on the GPU stream.
+LLAMA_API void llama_memory_flush_replay(llama_memory_t mem);

@@ -1445,11 +1445,17 @@ struct ggml_backend_cuda_context {
             bool         is_mxfp4      = false;
         };
 
+        static constexpr int kNumDenseQ8 = 2;
+        static constexpr int kMoeQ8Idx   = 2;
+        static constexpr int kTotalQ8    = 3;
         char *    q8_buf   = nullptr;
         size_t    q8_cap   = 0;
-        q8_slot_t q8[2];
+        q8_slot_t q8[kTotalQ8];
+        int       dense_q8_rr = 0;
         int32_t * ids_buf  = nullptr;
-        size_t    ids_cap  = 0; // capacity in int32_t elements
+        size_t    ids_cap  = 0; // capacity in int32_t elements for ids tables
+        uint32_t * active_buf = nullptr;
+        size_t     active_cap = 0; // capacity in uint32_t elements for active_meta + active_tiles
 
         bool        ids_valid = false;
         const void * ids_ptr   = nullptr;
@@ -1457,13 +1463,19 @@ struct ggml_backend_cuda_context {
         int64_t     ids_ne02 = 0, ids_ne12 = 0, ids_n_expert_used = 0, ids_ne11 = 0;
         int         ids_si1  = 0, ids_sis1 = 0;
 
+        bool           active_valid      = false;
+        const void *   active_bounds_ptr = nullptr;
+        int64_t        active_n_experts  = 0;
+        int            active_mmq_x      = 0;
+
         bool any_valid() const {
-            return q8[0].valid || q8[1].valid || ids_valid;
+            return q8[0].valid || q8[1].valid || q8[2].valid || ids_valid || active_valid;
         }
         void reset() {
-            q8[0].valid = false;
-            q8[1].valid = false;
-            ids_valid   = false;
+            for (int s = 0; s < kTotalQ8; ++s) { q8[s].valid = false; }
+            dense_q8_rr  = 0;
+            ids_valid    = false;
+            active_valid = false;
         }
         void invalidate_range(const void * ptr, size_t bytes) {
             if (!ptr || bytes == 0) { return; }
@@ -1475,13 +1487,14 @@ struct ggml_backend_cuda_context {
                 const uintptr_t p1 = p0 + b;
                 return w0 < p1 && p0 < w1;
             };
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < kTotalQ8; ++s) {
                 if (q8[s].valid && (overlaps(q8[s].src1_ptr, q8[s].src1_bytes) || overlaps(q8[s].ids_ptr, q8[s].ids_bytes))) {
                     q8[s].valid = false;
                 }
             }
             if (ids_valid && overlaps(ids_ptr, ids_bytes)) {
-                ids_valid = false;
+                ids_valid    = false;
+                active_valid = false;
             }
         }
     } mmq_reuse;

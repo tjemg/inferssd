@@ -52,13 +52,14 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
     if (w_down_inject) {
         ggml_tensor * both = build_lora_mm(w_down_inject, xn);
         const int64_t rank = hparams.hc_low_rank;
+        const bool allow_strided = cparams.ssd_hc_fused && cparams.offload_kqv;
         lo = ggml_view_2d(ctx0, both, rank, nt, both->nb[1], 0);
-        if (!ggml_is_contiguous(lo)) {
+        if (!allow_strided && !ggml_is_contiguous(lo)) {
             lo = ggml_cont(ctx0, lo);
         }
         if (inject) {
             *inject = ggml_view_2d(ctx0, both, hc, nt, both->nb[1], rank * both->nb[0]);
-            if (!ggml_is_contiguous(*inject)) {
+            if (!allow_strided && !ggml_is_contiguous(*inject)) {
                 *inject = ggml_cont(ctx0, *inject);
             }
         }
@@ -1177,8 +1178,9 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
             conv_kernel_size - 1, conv_channels, il);
 
     const bool direct_gdn_inplace =
-        inp->keep < 0 && !keeps_planes() && n_seq_tokens == 1 &&
-        cparams.fused_gdn_ar && cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32 &&
+        inp->keep < 0 && (!keeps_planes() || mctx_cur->is_replay_mode()) &&
+        (n_seq_tokens == 1 ? cparams.fused_gdn_ar : cparams.fused_gdn_ch) &&
+        cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32 &&
         llm_graph_input_rs::is_identity_copy(mctx_cur, uint32_t(n_seqs));
     ggml_tensor * state = nullptr;
     if (direct_gdn_inplace) {

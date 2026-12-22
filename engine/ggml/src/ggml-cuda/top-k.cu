@@ -297,12 +297,12 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
         const int ncols,
         const int nrows,
         const int k) {
-    constexpr int NTHREADS  = 256;
+    constexpr int NTHREADS  = 1024;
     constexpr int NBINS_MAX = 2048;
-    constexpr int MAX_CAND  = 512;
+    constexpr int MAX_CAND  = 2048;
 
     __shared__ uint32_t hist[NBINS_MAX];
-    __shared__ uint32_t warp_sum[8];
+    __shared__ uint32_t warp_sum[32];
     __shared__ uint32_t cand_key[MAX_CAND];
     __shared__ int      cand_idx[MAX_CAND];
     __shared__ uint32_t s_thresh_bin;
@@ -343,10 +343,10 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
                 }
             };
 
-            // Warp-coalesced strided scan (128 B/warp cache-line reads) spreads adjacent token IDs
-            // across distinct threads, avoiding fallback clustering on contiguous high-logit token bands.
+            // Coalesced stride-1024 streaming scan: adjacent token IDs map to distinct threads so
+            // clustered vocabulary logits never collide in one thread's top-2 and trigger fallback.
             for (int i = tid; i < ncols; i += NTHREADS) {
-                push_cand(topk_float_to_ordered_u32(row_x[i]), i);
+                push_cand(topk_float_to_ordered_u32(__ldcs(row_x + i)), i);
             }
 
             cand_key[tid]            = k1;
@@ -414,8 +414,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
             }
             __syncthreads();
 
-            // 8 warps each sum their chunk of nbins/8 bins to locate threshold bin fast
-            const int chunk = nbins >> 3;
+            // 32 warps each sum their chunk of nbins/32 bins to locate threshold bin fast
+            const int chunk = nbins >> 5;
             uint32_t wsum = 0u;
             for (int j = lane; j < chunk; j += 32) {
                 wsum += hist[warp * chunk + j];
@@ -428,8 +428,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
 
             if (tid == 0) {
                 uint32_t acc = 0u;
-                int tw = 7;
-                for (int w = 7; w >= 0; --w) {
+                int tw = 31;
+                for (int w = 31; w >= 0; --w) {
                     if (acc + warp_sum[w] >= (uint32_t) need) {
                         tw = w;
                         break;
@@ -552,7 +552,7 @@ static bool top_k_block_small_k(
     }
     if (launch) {
         const int grid_x = (int) std::min<int64_t>(nrows, 65535);
-        top_k_block_small_k_f32_i32_kernel<<<grid_x, 256, 0, stream>>>(src, dst, (int) ncols, (int) nrows, (int) k);
+        top_k_block_small_k_f32_i32_kernel<<<grid_x, 1024, 0, stream>>>(src, dst, (int) ncols, (int) nrows, (int) k);
     }
     return true;
 }

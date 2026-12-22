@@ -381,6 +381,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         auto features = std::make_unique<llm_graph_input_embd>(width);
         features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
         ggml_set_input(features->embd);
+        cb(features->embd, "inp_embd_dev", 0);
 
         const bool per_layer_mix = hparams.dflash_context_mix && !model.fc;
         auto * input = features->embd;

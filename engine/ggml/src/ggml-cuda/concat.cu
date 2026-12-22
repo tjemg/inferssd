@@ -141,6 +141,59 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 }
 
 
+// Coalesced 2D tiled kernel for dim==0 F32 concat when src1 is transposed along dim 0/1
+// (nb11 == sizeof(float) && nb0 == sizeof(float)), e.g. GDN conv state + token QKV concat.
+static __global__ void concat_dim0_f32_src1_trans_tiled(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+        float * __restrict__ dst,
+        int64_t ne00, int64_t ne10_s1, int64_t ne0, int64_t ne1, int64_t ne2,
+        uint64_t nb01, uint64_t nb02, uint64_t nb03,
+        uint64_t nb10, uint64_t nb12, uint64_t nb13,
+        uint64_t nb1,  uint64_t nb2,  uint64_t nb3) {
+    // Each CTA handles 64 rows along dim 1 (i1_base..i1_base+63) for one (i2, i3) plane.
+    constexpr int TILE_I1 = 64;
+    const int i1_base = blockIdx.x * TILE_I1;
+    const int plane   = blockIdx.y;
+    const int i3      = plane / (int) ne2;
+    const int i2      = plane - i3 * (int) ne2;
+
+    // Shared memory staging for transposed src1: [ne10_s1][TILE_I1 + 1] (max ne10_s1 <= 32)
+    extern __shared__ float smem[];
+    const int stride_sm = TILE_I1 + 1;
+
+    const char * s1_plane = src1 + (uint64_t) i3 * nb13 + (uint64_t) i2 * nb12;
+    for (int t = threadIdx.y; t < (int) ne10_s1; t += blockDim.y) {
+        const int i1 = i1_base + threadIdx.x;
+        if (i1 < (int) ne1) {
+            const float * p = reinterpret_cast<const float *>(s1_plane + (uint64_t) t * nb10);
+            smem[t * stride_sm + threadIdx.x] = p[i1];
+        }
+    }
+    __syncthreads();
+
+    const char * s0_plane = src0 + (uint64_t) i3 * nb03 + (uint64_t) i2 * nb02;
+    char * dst_plane      = reinterpret_cast<char *>(dst) + (uint64_t) i3 * nb3 + (uint64_t) i2 * nb2;
+
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int n_threads = blockDim.x * blockDim.y;
+    const int i1_count = min(TILE_I1, (int) ne1 - i1_base);
+    const int total = i1_count * (int) ne0;
+
+    for (int k = tid; k < total; k += n_threads) {
+        const int r  = k / (int) ne0;
+        const int c  = k - r * (int) ne0;
+        const int i1 = i1_base + r;
+        float val;
+        if (c < (int) ne00) {
+            val = reinterpret_cast<const float *>(s0_plane + (uint64_t) i1 * nb01)[c];
+        } else {
+            val = smem[(c - (int) ne00) * stride_sm + r];
+        }
+        reinterpret_cast<float *>(dst_plane + (uint64_t) i1 * nb1)[c] = val;
+    }
+}
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -189,6 +242,24 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             launch_contiguous(half{});
         }
     } else {
+        if (dim == 0 && src0->type == GGML_TYPE_F32 &&
+            src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            src1->nb[1] == sizeof(float) && src1->nb[0] > sizeof(float) &&
+            src1->ne[0] > 0 && src1->ne[0] <= 32 &&
+            dst->ne[1] > 0 && dst->ne[2] * dst->ne[3] <= 65535 &&
+            src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3]) {
+            constexpr int TILE_I1 = 64;
+            const dim3 grid((unsigned) ((dst->ne[1] + TILE_I1 - 1) / TILE_I1), (unsigned) (dst->ne[2] * dst->ne[3]), 1);
+            const dim3 block(TILE_I1, 4, 1);
+            const size_t smem_bytes = (size_t) src1->ne[0] * (TILE_I1 + 1) * sizeof(float);
+            concat_dim0_f32_src1_trans_tiled<<<grid, block, smem_bytes, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                src0->ne[0], src1->ne[0], dst->ne[0], dst->ne[1], dst->ne[2],
+                src0->nb[1], src0->nb[2], src0->nb[3],
+                src1->nb[0], src1->nb[2], src1->nb[3],
+                dst->nb[1],  dst->nb[2],  dst->nb[3]);
+            return;
+        }
         const int64_t total = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
         const int num_blocks = (int) std::min<int64_t>((total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
         const uint3 ne0_fd = init_fastdiv_values((uint32_t) dst->ne[0]);

@@ -40,3 +40,5 @@ void ggml_cuda_gdn_replay_register_stream(int device, cudaStream_t stream);
 void ggml_cuda_gdn_replay_unregister_stream(int device, cudaStream_t stream);
 void ggml_cuda_gdn_replay_wait_stream(int device, cudaStream_t stream);
 void ggml_cuda_gdn_replay_sync_host(int device);
+void ggml_cuda_gdn_replay_sync_if_overlaps(int device, const void * ptr, size_t size);
+void ggml_cuda_gdn_replay_sync_stream(int device, cudaStream_t stream);

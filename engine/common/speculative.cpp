@@ -778,6 +778,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
         for (int32_t layer : taps) {
             llama_set_embeddings_layer_inp(target, layer, true);
         }
+        if (!taps.empty() && taps.size() <= 8) {
+            llama_set_embeddings_layer_inp_device(target, taps.data(), (uint32_t) taps.size());
+        }
     }
 
     ~common_speculative_state_dflash() override {
@@ -844,6 +847,53 @@ struct common_speculative_state_dflash : public common_speculative_state {
                 continue;
             }
             if (!llama_memory_seq_rm(mem, sid, gap ? 0 : fp, -1)) {
+                return false;
+            }
+        }
+
+        if (llama_has_embeddings_layer_inp_dev(target)) {
+            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 128);
+            bool dev_ok = true;
+            bool dev_fallback = false;
+            for (size_t begin = 0; begin < rows.size();) {
+                inject.n_tokens = (int32_t) std::min<size_t>(dev_chunk, rows.size() - begin);
+                for (int32_t i = 0; i < inject.n_tokens; ++i) {
+                    const int32_t row = rows[begin + i];
+                    const llama_seq_id sid = row_seqs[begin + i];
+                    const llama_pos p0 = batch.pos[row];
+                    if (n_pos_per_embd_dft > 1) {
+                        if (!batch.token && batch.embd && batch.pos && n_pos_per_embd_tgt == n_pos_per_embd_dft) {
+                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                                inject.pos[(size_t) j * inject.n_tokens + i] = batch.pos[(size_t) j * batch.n_tokens + row];
+                            }
+                        } else {
+                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                                inject.pos[(size_t) j * inject.n_tokens + i] = p0;
+                            }
+                        }
+                    } else {
+                        inject.pos[i] = p0;
+                    }
+                    inject.n_seq_id[i] = 1;
+                    inject.seq_id[i][0] = sid;
+                    inject.logits[i] = 0;
+                }
+                const int32_t dev_rc = llama_decode_with_layer_inp_dev(ctx, target, inject, rows.data() + begin, inject.n_tokens);
+                if (dev_rc == 0) {
+                    begin += (size_t) inject.n_tokens;
+                    continue;
+                }
+                if (dev_rc == -100 && begin == 0) {
+                    dev_fallback = true;
+                }
+                dev_ok = false;
+                break;
+            }
+            if (dev_ok) {
+                n_ingest_tokens += rows.size();
+                return true;
+            }
+            if (!dev_fallback) {
                 return false;
             }
         }
@@ -1026,6 +1076,59 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
         if (!llama_memory_seq_rm(mem, 0, gap ? 0 : first_pos, -1)) {
             return false;
+        }
+
+        if (llama_has_embeddings_layer_inp_dev(target)) {
+            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 128);
+            const bool track_reuse = common_speculative_graph_reuse_enabled();
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
+            bool dev_ok = true;
+            bool dev_fallback = false;
+            for (size_t begin = 0; begin < rows.size();) {
+                inject.n_tokens = (int32_t) std::min<size_t>(dev_chunk, rows.size() - begin);
+                for (int32_t i = 0; i < inject.n_tokens; ++i) {
+                    const int32_t row = rows[begin + i];
+                    const llama_pos p0 = batch.pos ? batch.pos[row] : (first_pos + (llama_pos) (begin + i));
+                    if (n_pos_per_embd_dft > 1) {
+                        if (!batch.token && batch.embd && batch.pos && n_pos_per_embd_tgt == n_pos_per_embd_dft) {
+                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                                inject.pos[(size_t) j * inject.n_tokens + i] = batch.pos[(size_t) j * batch.n_tokens + row];
+                            }
+                        } else {
+                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                                inject.pos[(size_t) j * inject.n_tokens + i] = p0;
+                            }
+                        }
+                    } else {
+                        inject.pos[i] = p0;
+                    }
+                    inject.n_seq_id[i] = 1;
+                    inject.seq_id[i][0] = 0;
+                    inject.logits[i] = 0;
+                }
+                const int32_t dev_rc = llama_decode_with_layer_inp_dev(ctx, target, inject, rows.data() + begin, inject.n_tokens);
+                if (dev_rc == 0) {
+                    begin += (size_t) inject.n_tokens;
+                    continue;
+                }
+                if (dev_rc == -100 && begin == 0) {
+                    dev_fallback = true;
+                }
+                dev_ok = false;
+                break;
+            }
+            if (dev_ok) {
+                if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                        llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+                    last_process_graph_rebuilt = true;
+                }
+                n_ingest_tokens += rows.size();
+                return true;
+            }
+            if (!dev_fallback) {
+                return false;
+            }
         }
 
         llama_synchronize(target);
