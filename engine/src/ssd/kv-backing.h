@@ -12,7 +12,7 @@ namespace ssd {
 // creating the mapping does not fault in its pages.
 class kv_backing {
 public:
-    kv_backing(const std::filesystem::path & directory, size_t bytes);
+    kv_backing(const std::filesystem::path & directory, size_t bytes, bool allow_sparse = false);
     ~kv_backing();
 
     kv_backing(const kv_backing &) = delete;

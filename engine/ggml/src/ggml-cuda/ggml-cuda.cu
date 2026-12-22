@@ -3333,9 +3333,12 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     // stream-k would split very few tiles across all SMs and pay heavy serial fixup overhead.
     // Also route small-K Q8_0 projections (K <= 512, <= 4 MMQ K-iterations) to small_k MMVQ,
     // avoiding MMQ pipeline/stream-k fixup and mmq-specific activation re-quantization overhead.
+    // When MMQ output tiles are <= nsm/4 (and <= 16), stream-k splits each tile across >= 4 SMs
+    // and pays heavy serial fixup + MMQ activation re-quantization overhead; MMVQ with Q8_1 reuse
+    // fills all SMs directly across output rows with no fixup.
     const bool use_ext_mmvq = GGML_CUDA_CC_IS_NVIDIA(cc_sel) && ext_mmvq_type &&
         src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src1->ne[1] <= MMVQ_DENSE_MAX_BATCH_SIZE &&
-        ((mmq_tiles_est <= 4 && mmq_tiles_est < nsm_sel) ||
+        ((mmq_tiles_est <= 16 && mmq_tiles_est * 4 <= nsm_sel) ||
          (src0->type == GGML_TYPE_Q8_0 && src0->ne[0] <= 512 && src0->ne[1] <= 2048));
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
@@ -3607,6 +3610,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (ggml_is_quantized(src0->type)) {
             if (ne2 <= mmvq_mmid_max) {
                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+                return;
+            }
+            if (ne13 == 1 && nb2 == (size_t) ids->ne[0] * nb1 &&
+                    ggml_cuda_should_use_mmvq_moe_grouped(src0->type, ne02, ids->ne[0], ne12)) {
+                ggml_cuda_mul_mat_vec_q_moe_grouped(ctx, src0, src1, ids, dst);
                 return;
             }
         } else if (mmvf_fast_candidate) {
@@ -7233,6 +7241,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
                         return true;
                     default:
                         return false;
@@ -8346,6 +8357,12 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_cuda_kv_stream_v1(vo
     return &api;
 }
 
+static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_dev_t dev, const void * params) {
+    if (!dev || !dev->context || !params) { return false; }
+    auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_gdn_replay_layers(dev_ctx->device, (const ggml_cuda_gdn_replay_params *) params);
+}
+
 static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->abort_callback      = abort_callback;
@@ -8360,6 +8377,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_replay_v1") == 0) {
+        return (void *)ggml_backend_cuda_gdn_replay_v1;
     }
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;

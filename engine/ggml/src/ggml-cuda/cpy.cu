@@ -318,6 +318,39 @@ static void ggml_cpy_scalar_cuda(
     }
 }
 
+
+static __global__ void cpy_f32_q8_0_warp_kernel(
+        const char * __restrict__ cx, char * __restrict__ cdst,
+        const int64_t n_blocks,
+        const int64_t n_blks_0, const int64_t ne01, const int64_t ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const int64_t blk = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk >= n_blocks) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int64_t i00_blk = blk % n_blks_0;
+    int64_t rem = blk / n_blks_0;
+    const int64_t i01 = rem % ne01;
+    rem /= ne01;
+    const int64_t i02 = rem % ne02;
+    const int64_t i03 = rem / ne02;
+
+    const float * x = (const float *) (cx + i03 * nb03 + i02 * nb02 + i01 * nb01) + i00_blk * QK8_0;
+    block_q8_0 * y  = (block_q8_0 *) (cdst + i03 * nb13 + i02 * nb12 + i01 * nb11) + i00_blk;
+
+    const float v = x[lane];
+    float amax = fabsf(v);
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+    const float d  = amax / 127.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    if (lane == 0) {
+        y->d = __float2half(d);
+    }
+    y->qs[lane] = (int8_t) roundf(v * id);
+}
+
 static void ggml_cpy_f32_q8_0_cuda(
     const char * cx, char * cdst, const int64_t ne,
     const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -326,6 +359,16 @@ static void ggml_cpy_f32_q8_0_cuda(
     GGML_ASSERT(ne % QK8_0 == 0);
     const int64_t num_blocks = ne / QK8_0;
     GGML_ASSERT(num_blocks < UINT_MAX);
+    if (nb00 == (int64_t) sizeof(float) && nb10 == (int64_t) sizeof(block_q8_0) &&
+            ne00 % QK8_0 == 0 && ne10 == ne00 && ne01 == ne11 && ne02 == ne12) {
+        const int64_t n_blks_0 = ne00 / QK8_0;
+        constexpr int warps_per_block = 8;
+        const dim3 block_dims(WARP_SIZE, warps_per_block, 1);
+        const dim3 grid_dims((unsigned) ((num_blocks + warps_per_block - 1) / warps_per_block), 1, 1);
+        cpy_f32_q8_0_warp_kernel<<<grid_dims, block_dims, 0, stream>>>(
+            cx, cdst, num_blocks, n_blks_0, ne01, ne02, nb01, nb02, nb03, nb11, nb12, nb13);
+        return;
+    }
     cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, 1, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }

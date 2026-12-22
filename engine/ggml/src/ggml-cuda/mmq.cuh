@@ -4473,6 +4473,16 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     const int mmq_x_max = get_mmq_x_max_host(cc);
     const int mmq_y = get_mmq_y_host(cc);
 
+    int64_t target_ncols = args.ncols_max;
+    if (args.ids_dst != nullptr && args.nchannels_y >= 16 && args.ncols_max > 16) {
+        // For sparse MoE MUL_MAT_ID with many experts, size mmq_x to expected tokens per expert
+        // rather than total batch size so SM occupancy stays high and MMA lanes are not mostly padded.
+        const int64_t avg_cols = (args.ncols_dst + args.nchannels_y - 1) / args.nchannels_y;
+        if (avg_cols <= 4) {
+            target_ncols = std::min<int64_t>(args.ncols_max, (int64_t) 16);
+        }
+    }
+
     int mmq_x_best  = 0;
     int ntiles_x_best = INT_MAX;
 
@@ -4483,7 +4493,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
             continue;
         }
 
-        const int ntiles_x = (args.ncols_max + mmq_x - 1) / mmq_x;
+        const int ntiles_x = (target_ncols + mmq_x - 1) / mmq_x;
 
         if (ntiles_x < ntiles_x_best) {
             mmq_x_best = mmq_x;

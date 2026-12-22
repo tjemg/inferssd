@@ -579,8 +579,8 @@ llama_context::llama_context(
     std::shared_ptr<llama_kv_spill_budget> spill_budget;
     if (ssd_runtime) {
         if (const auto * paths = ssd_runtime->settings.paths("kv.spill_directory"); paths && !paths->empty()) {
-            if (paths->size() != 1 || cparams.n_seq_max != 1) {
-                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence");
+            if (paths->size() != 1 || (cparams.n_seq_max != 1 && !cparams.kv_unified)) {
+                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence (or unified KV cache)");
             }
             spill_directory = paths->front();
         }
@@ -611,19 +611,21 @@ llama_context::llama_context(
         // without (the expert caches and the layers a GPU holds give it room as it grows). On a discrete GPU with
         // growable host buffers, overflow layers can spill to host RAM automatically; with kv.spill_directory, overflow
         // past memory spills layer-by-layer to the SSD directory.
+        const bool single_kv_stream = cparams.n_seq_max == 1 || cparams.kv_unified;
         const bool fit_requested = params.n_ctx == 0 && ssd_runtime && cparams.n_seq_max == 1;
         const bool has_discrete_gpu = std::any_of(model.devices.begin(), model.devices.end(),
                 [](const auto & dev) { return dev.dev && !ssd::gpu::shares_host_memory(dev.dev); });
-        const bool host_spill_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
+        const bool host_spill_candidate = ssd_runtime && single_kv_stream &&
             has_discrete_gpu && cparams.n_ctx > llama_kv_cache::n_grow_default;
-        const bool dynamic_q8_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
+        const bool dynamic_q8_candidate = ssd_runtime && single_kv_stream &&
             cparams.flash_attn &&
             params_mem.type_k == GGML_TYPE_F16 && params_mem.type_v == GGML_TYPE_F16 &&
             cparams.n_ctx > llama_kv_cache::n_grow_default;
         bool backend_limit_checked = false;
         if (fit_requested || !spill_directory.empty() || host_spill_candidate || dynamic_q8_candidate) {
             const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget, fit_requested, &backend_limit_checked);
-            const bool clamp_explicit_ssd = !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
+            const bool multi_seq_unified_explicit = !fit_requested && cparams.kv_unified && cparams.n_seq_max > 1;
+            const bool clamp_explicit_ssd = !multi_seq_unified_explicit && !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
             if (fitted && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd)) {
                 apply_n_ctx_seq(fitted);
             }
@@ -5180,7 +5182,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                 }
 
                 seq_output_count[seq_id]++;
-                if (seq_output_count[seq_id] > 1) {
+                if (seq_output_count[seq_id] > 1 && !samplers_are_token_only(sampling.samplers)) {
                     LLAMA_LOG_ERROR("%s: backend sampling requires at most one output token per sequence (seq_id %d had %d)\n",
                             __func__, seq_id, seq_output_count[seq_id]);
                     return -1;
@@ -5788,7 +5790,15 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // Copy backend sampling output if this ubatch produced any sampling tensors.
-            if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
+            if (has_samplers && res->t_sampled_all != nullptr && n_outputs > 0) {
+                ggml_backend_t backend_s = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_all);
+                GGML_ASSERT(backend_s != nullptr);
+                GGML_ASSERT(sampling.sampled.has_data());
+                GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) sampling.sampled.size);
+                ggml_backend_tensor_get_async(
+                    backend_s, res->t_sampled_all, sampling.sampled.data + n_outputs_prev,
+                    0, n_outputs * sizeof(llama_token));
+            } else if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
                 const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
                 const auto stride = n_vocab;
 

@@ -649,6 +649,7 @@ llama_kv_cache::llama_kv_cache(
             head_dims_dynamic_q8_ok &&
             model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
             hparams.n_rel_attn_bkts == 0 &&
+            hparams.indexer_top_k == 0 &&
             model.arch != LLM_ARCH_GROK;
 
     if (attn_rot_k || attn_rot_v) {
@@ -1438,7 +1439,8 @@ bool llama_kv_cache::ensure_ssd_backing(size_t initial_active_bytes) {
     }
     std::shared_ptr<ssd::kv_backing> created;
     try {
-        created = std::make_shared<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes);
+        const bool allow_sparse = n_seq_max > 1 && n_stream == 1;
+        created = std::make_shared<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes, allow_sparse);
         // Require one initial flush_all_dirty() per backing lifetime before the first scheduler
         // pass with already_flushed=true (covers any pre-scheduler raw mmap writes) without
         // forcing full-backing flushes whenever sched_reserve rebuilds the scheduler.

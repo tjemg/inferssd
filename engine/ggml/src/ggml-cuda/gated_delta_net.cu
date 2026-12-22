@@ -315,3 +315,194 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
         }
     }
 }
+
+
+// O(1)-VRAM speculative rollback replay: replays accepted prefix tokens [0, k_step)
+// from pre-step snapshot S_prev / R_prev using cached (k, v, gate, beta) and raw conv inputs.
+namespace {
+
+constexpr int GDN_REPLAY_MAX_LAYERS = 128;
+constexpr int GDN_REPLAY_MAX_SEQS   = 128;
+
+struct gdn_replay_dev_args {
+    int32_t cell_ids[GDN_REPLAY_MAX_SEQS];
+    int32_t k_steps[GDN_REPLAY_MAX_SEQS];
+    float * s_live[GDN_REPLAY_MAX_LAYERS];
+    const void * s_prev[GDN_REPLAY_MAX_LAYERS];
+    const half * kv_buf[GDN_REPLAY_MAX_LAYERS];
+    const float * gb_buf[GDN_REPLAY_MAX_LAYERS];
+    float * r_live[GDN_REPLAY_MAX_LAYERS];
+    const float * r_prev[GDN_REPLAY_MAX_LAYERS];
+    const half * rx_buf[GDN_REPLAY_MAX_LAYERS];
+};
+
+template <int S_v, int S_PREV_MODE>
+static __global__ void gdn_replay_s_kernel(
+        const gdn_replay_dev_args * __restrict__ args,
+        int32_t n_rs_seq, int32_t H_v, int32_t H_k) {
+    constexpr int warp_size = 32;
+    constexpr int rows_per_lane = S_v / warp_size;
+
+    const int lane   = threadIdx.x;
+    const int col    = (blockIdx.x % (S_v / 4)) * 4 + threadIdx.y;
+    const int h_idx  = blockIdx.x / (S_v / 4);
+    const int s_idx  = blockIdx.y;
+    const int l_idx  = blockIdx.z;
+
+    if (h_idx >= H_v || col >= S_v) { return; }
+
+    const int cell   = args->cell_ids[s_idx];
+    const int k_step = args->k_steps[s_idx];
+    if (k_step <= 0) { return; }
+
+    const int64_t state_stride = (int64_t) S_v * S_v * H_v;
+    const int64_t head_off     = (int64_t) cell * state_stride + (int64_t) h_idx * S_v * S_v + (int64_t) col * S_v;
+
+    float s_shard[rows_per_lane];
+    if constexpr (S_PREV_MODE == 2) {
+        const block_q8_0 * sp = (const block_q8_0 *) args->s_prev[l_idx] + (head_off / QK8_0);
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            const float d = __half2float(sp[r].d);
+            s_shard[r] = d * float(sp[r].qs[lane]);
+        }
+    } else if constexpr (S_PREV_MODE == 1) {
+        const half * sp = (const half *) args->s_prev[l_idx] + head_off;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            s_shard[r] = __half2float(sp[r * warp_size + lane]);
+        }
+    } else {
+        const float * sp = (const float *) args->s_prev[l_idx] + head_off;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            s_shard[r] = sp[r * warp_size + lane];
+        }
+    }
+
+    const int k_dim  = H_k * S_v;
+    const int v_dim  = H_v * S_v;
+    const int kv_dim = k_dim + v_dim;
+    const int gb_dim = 2 * H_v;
+    const int h_k    = h_idx % H_k;
+
+    const half * kv_seq = args->kv_buf[l_idx] + (int64_t) cell * n_rs_seq * kv_dim;
+    const float * gb_seq = args->gb_buf[l_idx] + (int64_t) cell * n_rs_seq * gb_dim;
+
+    for (int t = 0; t < k_step; ++t) {
+        const half * kv_t = kv_seq + (int64_t) t * kv_dim;
+        const half * k_t  = kv_t + (int64_t) h_k * S_v;
+        const half * v_t  = kv_t + k_dim + (int64_t) h_idx * S_v;
+        const float * gb_t = gb_seq + (int64_t) t * gb_dim;
+
+        const float g_val    = expf(gb_t[h_idx]);
+        const float beta_val = gb_t[H_v + h_idx];
+        const float v_col    = __half2float(v_t[col]);
+
+        float k_reg[rows_per_lane];
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            k_reg[r] = __half2float(k_t[r * warp_size + lane]);
+            kv_shard += s_shard[r] * k_reg[r];
+        }
+        const float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+        }
+    }
+
+    float * s_out = args->s_live[l_idx] + head_off;
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; ++r) {
+        s_out[r * warp_size + lane] = s_shard[r];
+    }
+}
+
+static __global__ void gdn_replay_r_kernel(
+        const gdn_replay_dev_args * __restrict__ args,
+        int32_t n_rs_seq, int32_t conv_cols, int32_t conv_channels) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_channels) { return; }
+    const int s_idx = blockIdx.y;
+    const int l_idx = blockIdx.z;
+
+    const int cell   = args->cell_ids[s_idx];
+    const int k_step = args->k_steps[s_idx];
+    if (k_step <= 0) { return; }
+
+    const int64_t r_stride = (int64_t) conv_cols * conv_channels;
+    float * r_out          = args->r_live[l_idx] + (int64_t) cell * r_stride + (int64_t) ch * conv_cols;
+    const float * r_in     = args->r_prev[l_idx] + (int64_t) cell * r_stride + (int64_t) ch * conv_cols;
+    const half * rx_seq    = args->rx_buf[l_idx] + (int64_t) cell * n_rs_seq * conv_channels;
+
+    for (int j = 0; j < conv_cols; ++j) {
+        const int pos = k_step + j;
+        if (pos < conv_cols) {
+            r_out[j] = r_in[pos];
+        } else {
+            const int t = pos - conv_cols;
+            r_out[j] = __half2float(rx_seq[(int64_t) t * conv_channels + ch]);
+        }
+    }
+}
+
+} // namespace
+
+bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params * p) {
+    if (!p || p->n_layers <= 0 || p->n_seqs_replay <= 0 ||
+            p->n_layers > GDN_REPLAY_MAX_LAYERS || p->n_seqs_replay > GDN_REPLAY_MAX_SEQS ||
+            p->S_v != 128 || p->H_v <= 0 || p->H_k <= 0 || (p->H_v % p->H_k) != 0) {
+        return false;
+    }
+
+    CUDA_CHECK(cudaSetDevice(device));
+
+    static gdn_replay_dev_args * d_args_by_dev[GGML_CUDA_MAX_DEVICES] = {};
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return false; }
+    if (!d_args_by_dev[device]) {
+        CUDA_CHECK(cudaMalloc(&d_args_by_dev[device], sizeof(gdn_replay_dev_args)));
+    }
+
+    gdn_replay_dev_args h_args{};
+    for (int i = 0; i < p->n_seqs_replay; ++i) {
+        h_args.cell_ids[i] = p->h_cell_ids[i];
+        h_args.k_steps[i]  = p->h_k_steps[i];
+    }
+    for (int l = 0; l < p->n_layers; ++l) {
+        h_args.s_live[l] = p->h_s_live[l];
+        h_args.s_prev[l] = p->h_s_prev[l];
+        h_args.kv_buf[l] = (const half *) p->h_kv_buf[l];
+        h_args.gb_buf[l] = p->h_gb_buf[l];
+        h_args.r_live[l] = p->h_r_live[l];
+        h_args.r_prev[l] = p->h_r_prev[l];
+        h_args.rx_buf[l] = (const half *) p->h_rx_buf[l];
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(d_args_by_dev[device], &h_args, sizeof(h_args), cudaMemcpyHostToDevice, 0));
+
+    const dim3 s_block(32, 4, 1);
+    const dim3 s_grid((unsigned) (p->H_v * (p->S_v / 4)), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
+    if (p->s_prev_f16 == 2) {
+        gdn_replay_s_kernel<128, 2><<<s_grid, s_block, 0, 0>>>(
+            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+    } else if (p->s_prev_f16 == 1) {
+        gdn_replay_s_kernel<128, 1><<<s_grid, s_block, 0, 0>>>(
+            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+    } else {
+        gdn_replay_s_kernel<128, 0><<<s_grid, s_block, 0, 0>>>(
+            d_args_by_dev[device], p->n_rs_seq, p->H_v, p->H_k);
+    }
+
+    if (p->conv_cols > 0 && p->conv_channels > 0) {
+        const dim3 r_block(256, 1, 1);
+        const dim3 r_grid((unsigned) ((p->conv_channels + 255) / 256), (unsigned) p->n_seqs_replay, (unsigned) p->n_layers);
+        gdn_replay_r_kernel<<<r_grid, r_block, 0, 0>>>(
+            d_args_by_dev[device], p->n_rs_seq, p->conv_cols, p->conv_channels);
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(0));
+    return true;
+}

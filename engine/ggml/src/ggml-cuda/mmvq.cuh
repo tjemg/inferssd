@@ -14,6 +14,10 @@ int get_mmvq_mmid_max_batch_for_moe(ggml_type type, int cc, int64_t n_experts, i
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
+void ggml_cuda_mul_mat_vec_q_moe_grouped(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+bool ggml_cuda_should_use_mmvq_moe_grouped(ggml_type type, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens);
+
 void ggml_cuda_mul_mat_vec_q_moe_reduce(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
     const ggml_tensor * probs, const ggml_tensor * prior, ggml_tensor * dst);

@@ -1636,6 +1636,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
     t_sampled.clear();
+    t_sampled_all = nullptr;
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
@@ -5174,6 +5175,37 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits already has ne[1] >= 1 here, so inactive samplers can safely view row 0
     // without allocating and copying an extra padded logits row on every step.
     ggml_tensor * logits_t = res->t_logits;
+
+    // Fast batched path: when every output row in this ubatch belongs to a sequence with a
+    // pure 1-node +greedy backend sampler (including multi-row speculative verification), compute
+    // all argmax tokens in one single ggml_argmax(logits_t) call instead of 1 row per seq_id.
+    if (logit_row_idx > 0 && logit_row_idx == logits_t->ne[1]) {
+        bool all_pure_greedy = true;
+        for (uint32_t i = 0; i < ubatch.n_tokens && all_pure_greedy; i++) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+            const auto it = samplers.find(seq_id);
+            if (it == samplers.end() || !it->second || llama_sampler_chain_n(it->second) != 1) {
+                all_pure_greedy = false;
+                break;
+            }
+            const llama_sampler * elem = llama_sampler_chain_get(it->second, 0);
+            const char * name = elem ? llama_sampler_name(elem) : nullptr;
+            if (!name || std::strcmp(name, "+greedy") != 0) {
+                all_pure_greedy = false;
+                break;
+            }
+        }
+        if (all_pure_greedy) {
+            ggml_tensor * sampled_all = ggml_argmax(ctx0, logits_t);
+            ggml_format_name(sampled_all, "sampled_all");
+            res->t_sampled_all = sampled_all;
+            ggml_build_forward_expand(gf, sampled_all);
+            return;
+        }
+    }
 
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = seq_to_logit_row.find(seq_id);

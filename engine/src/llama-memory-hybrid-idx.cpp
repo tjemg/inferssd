@@ -44,7 +44,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_k, type_v, v_trans, kv_size, n_pad, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, offload, unified,
-        filter_attn, filter_recr, llama_kv_cache::n_grow_default, n_rs_seq),
+        filter_attn, filter_recr, (unified && n_seq_max > 1) ? 4096u : llama_kv_cache::n_grow_default, n_rs_seq),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -69,7 +69,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             filter_idx, nullptr, "idx_",
-            get_mem_attn()->get_can_grow() ? llama_kv_cache::n_grow_default : 0);
+            get_mem_attn()->get_can_grow() ? ((unified && n_seq_max > 1) ? 4096u : llama_kv_cache::n_grow_default) : 0);
     }()) {
     GGML_ASSERT(!mem_idx || mem_idx->get_size() >= get_mem_attn()->get_size());
 
@@ -758,10 +758,12 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_stream();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
-        st.n_new   = st.n_pool_real;
+        // Reserve scratch for realistic per-ubatch pool updates rather than re-pooling every cell in
+        // the entire context at once (which would bloat GPU compute buffers by >1 GiB on large caches).
+        st.n_new   = std::min<uint32_t>(st.n_pool_real, 2048u);
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
@@ -1026,7 +1028,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    const uint32_t n_pool_max = std::max(st.n_pool_real, kv_size / kpool * idx->get_n_stream());
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real, idx->get_n_seq_max()) - 1, n_pool_max})});
 }
