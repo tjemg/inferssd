@@ -852,7 +852,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         if (llama_has_embeddings_layer_inp_dev(target)) {
-            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 128);
+            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 256);
             bool dev_ok = true;
             bool dev_fallback = false;
             for (size_t begin = 0; begin < rows.size();) {
@@ -1079,7 +1079,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         if (llama_has_embeddings_layer_inp_dev(target)) {
-            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 128);
+            const size_t dev_chunk = std::min<size_t>((size_t) capacity, 256);
             const bool track_reuse = common_speculative_graph_reuse_enabled();
             const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
@@ -2444,7 +2444,7 @@ common_speculative * common_speculative_init(
     if (is_paired_model) {
         char target_arch[64] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
-        if (std::strcmp(target_arch, "qwen4exp") != 0) {
+        if (std::strcmp(target_arch, "qwen4exp") != 0 && std::strcmp(target_arch, "muse-glimmer") != 0) {
             LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
                     __func__, common_speculative_type_to_str(paired_type).c_str(), target_arch);
             return nullptr;

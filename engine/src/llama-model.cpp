@@ -2119,6 +2119,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_MUSE_GLIMMER:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
+                ml.get_key(LLM_KV_LOGIT_SCALE,                 hparams.f_logit_scale);
+
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.set_swa_pattern(4);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.rope_pattern[i] = hparams.swa_layers[i] ? 1u : 0u;
+                }
+
+                switch (hparams.n_layer) {
+                    case 52: type = LLM_TYPE_30B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_OPENELM:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -5493,7 +5515,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // GGML_OP_GET_ROWS for tok_embd's quant type, no explicit user override targets token_embd, and the GPU
     // has comfortable memory headroom (or output is already tied to token_embd on the same device).
     // Keeps PLE/Engram tables on CPU and never starves layers or KV cache on tight-VRAM GPUs.
-    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0 && !ml.home_layer_matrices) {
+    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0) {
         ggml_backend_dev_t dev0 = pimpl->dev_layer[0].dev;
         const enum ggml_backend_dev_type dev0_type = ggml_backend_dev_type(dev0);
         if (dev0_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev0_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -5605,7 +5627,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     constexpr uint64_t kInputOffloadMinSpare = 4ull << 30;
                     const uint64_t spare_req = std::max<uint64_t>(kInputOffloadMinSpare, (uint64_t) tok_bytes * 4);
 
-                    const bool fits_budget = tied_on_dev0
+                    const bool fits_budget = (tied_on_dev0 && !ml.home_layer_matrices)
                         ? (dev_free > 0 && dev_total > 0)
                         : (dev_free > dev0_resident && (dev_free - dev0_resident) >= spare_req);
 
@@ -7748,6 +7770,34 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff,   n_expert}, 0);
                         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff,   n_embd, n_expert}, 0);
                         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff,   n_expert}, 0);
+                    }
+                } break;
+            case LLM_ARCH_MUSE_GLIMMER:
+                {
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
+
+                        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
                     }
                 } break;
             case LLM_ARCH_MUSE_SPARK:
@@ -14694,6 +14744,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_muse_spark>(*this, params);
             } break;
+        case LLM_ARCH_MUSE_GLIMMER:
+            {
+                llm = std::make_unique<llm_build_muse_glimmer>(*this, params);
+            } break;
         case LLM_ARCH_OLMOE:
             {
                 llm = std::make_unique<llm_build_olmoe>(*this, params);
@@ -15311,6 +15365,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_MUSE_SPARK:
+        case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_PLM:
         case LLM_ARCH_CHATGLM:
         case LLM_ARCH_GRANITE:

@@ -1162,13 +1162,13 @@ bool llama_try_set_input_embd_dev(const llama_ubatch * ubatch, ggml_tensor * emb
     if (ggml_backend_buffer_is_host(embd->buffer)) {
         return false;
     }
-    if (n_tokens <= 0 || n_tokens > 128 || n_embd != (int64_t) dc->row_elems) {
+    if (n_tokens <= 0 || n_tokens > 256 || n_embd != (int64_t) dc->row_elems) {
         return false;
     }
     if (dc->ops->backend_device(dc->dst_backend) != dc->src_device) {
         return false;
     }
-    int32_t mapped_rows[128];
+    int32_t mapped_rows[256];
     const int32_t * gather_rows = dc->rows;
     if (ubatch && ubatch->batch_idx != nullptr) {
         for (int64_t i = 0; i < n_tokens; ++i) {
@@ -4500,7 +4500,7 @@ void llama_context::set_embeddings_layer_inp_device(const int32_t * taps, uint32
 int32_t llama_context::decode_with_layer_inp_dev(
         llama_context & src_ctx, const llama_batch & batch_inp, const int32_t * rows, int32_t n_rows) {
     if (!src_ctx.embd_layer_inp_dev_valid || !src_ctx.embd_layer_inp_dev_buf ||
-        !src_ctx.embd_layer_inp_ops || !rows || n_rows <= 0 || n_rows > 128 ||
+        !src_ctx.embd_layer_inp_ops || !rows || n_rows <= 0 || n_rows > 256 ||
         n_rows != batch_inp.n_tokens) {
         return -100;
     }
@@ -6288,8 +6288,8 @@ void llama_context::extract_layer_inputs(
     // layer inputs on GPU in interleaved [token, tap, hidden] layout so a co-resident CUDA
     // drafter can ingest them directly via async D2D with zero PCIe round-trip or CPU memcpy.
     if (!embd_layer_inp_dev_taps.empty() &&
-        embd_layer_inp_cur_batch_tokens > 0 && embd_layer_inp_cur_batch_tokens <= 128 &&
-        n_tokens > 0 && token_offset + n_tokens <= 128) {
+        embd_layer_inp_cur_batch_tokens > 0 && embd_layer_inp_cur_batch_tokens <= 256 &&
+        n_tokens > 0 && token_offset + n_tokens <= 256) {
         const size_t n_taps = embd_layer_inp_dev_taps.size();
         const void * src_devs[8] = {};
         ggml_backend_t shared_backend = nullptr;
@@ -6332,8 +6332,8 @@ void llama_context::extract_layer_inputs(
                         req_rows = std::max(req_rows, (size_t) ubatch.batch_idx[t] + 1);
                     }
                 }
-                if (ok && req_rows <= 128) {
-                    const size_t cap_rows = 128;
+                if (ok && req_rows <= 256) {
+                    const size_t cap_rows = req_rows <= 128 ? 128 : 256;
                     if (!embd_layer_inp_dev_buf || embd_layer_inp_dev_cap_rows < cap_rows ||
                         embd_layer_inp_dev_device != dev_id) {
                         if (embd_layer_inp_dev_buf) {

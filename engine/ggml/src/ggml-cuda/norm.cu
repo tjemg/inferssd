@@ -157,7 +157,7 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
-template <int block_size, bool do_multiply = false, bool do_scale = false>
+template <int block_size, bool do_multiply = false, bool do_scale = false, bool do_add = false>
 static __global__ void rms_norm_f32_vec4(
         const float * __restrict__ x,
         float * __restrict__ dst,
@@ -173,7 +173,14 @@ static __global__ void rms_norm_f32_vec4(
         const uint3 mul_nrows_packed = make_uint3(0, 0, 0),
         const uint3 mul_nchannels_packed = make_uint3(0, 0, 0),
         const uint3 mul_nsamples_packed = make_uint3(0, 0, 0),
-        const float post_scale = 1.0f) {
+        const float post_scale = 1.0f,
+        const float * __restrict__ add = nullptr,
+        const int64_t add_stride_row4 = 0,
+        const int64_t add_stride_channel4 = 0,
+        const int64_t add_stride_sample4 = 0,
+        const uint3 add_nrows_packed = make_uint3(0, 0, 0),
+        const uint3 add_nchannels_packed = make_uint3(0, 0, 0),
+        const uint3 add_nsamples_packed = make_uint3(0, 0, 0)) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
     const int row       = blockIdx.x;
@@ -189,6 +196,13 @@ static __global__ void rms_norm_f32_vec4(
         const uint32_t mc = fastmodulo(channel, mul_nchannels_packed);
         const uint32_t ms = fastmodulo(sample,  mul_nsamples_packed);
         mul4 = reinterpret_cast<const float4 *>(mul) + ms * mul_stride_sample4 + mc * mul_stride_channel4 + mr * mul_stride_row4;
+    }
+    const float4 * add4 = nullptr;
+    if constexpr (do_add) {
+        const uint32_t ar = fastmodulo(row,     add_nrows_packed);
+        const uint32_t ac = fastmodulo(channel, add_nchannels_packed);
+        const uint32_t as = fastmodulo(sample,  add_nsamples_packed);
+        add4 = reinterpret_cast<const float4 *>(add) + as * add_stride_sample4 + ac * add_stride_channel4 + ar * add_stride_row4;
     }
 
     // Fast single-pass register-cached path for common head/hidden sizes (<= 2 float4/thread).
@@ -222,7 +236,11 @@ static __global__ void rms_norm_f32_vec4(
         }
 
         if (has0) {
-            if constexpr (do_multiply) {
+            if constexpr (do_multiply && do_add) {
+                const float4 m0 = mul4[tid];
+                const float4 a0 = add4[tid];
+                dst4[tid] = make_float4(scale * v0.x * m0.x + a0.x, scale * v0.y * m0.y + a0.y, scale * v0.z * m0.z + a0.z, scale * v0.w * m0.w + a0.w);
+            } else if constexpr (do_multiply) {
                 const float4 m0 = mul4[tid];
                 dst4[tid] = make_float4(scale * v0.x * m0.x, scale * v0.y * m0.y, scale * v0.z * m0.z, scale * v0.w * m0.w);
             } else {
@@ -230,7 +248,11 @@ static __global__ void rms_norm_f32_vec4(
             }
         }
         if (has1) {
-            if constexpr (do_multiply) {
+            if constexpr (do_multiply && do_add) {
+                const float4 m1 = mul4[tid + block_size];
+                const float4 a1 = add4[tid + block_size];
+                dst4[tid + block_size] = make_float4(scale * v1.x * m1.x + a1.x, scale * v1.y * m1.y + a1.y, scale * v1.z * m1.z + a1.z, scale * v1.w * m1.w + a1.w);
+            } else if constexpr (do_multiply) {
                 const float4 m1 = mul4[tid + block_size];
                 dst4[tid + block_size] = make_float4(scale * v1.x * m1.x, scale * v1.y * m1.y, scale * v1.z * m1.z, scale * v1.w * m1.w);
             } else {
@@ -259,7 +281,11 @@ static __global__ void rms_norm_f32_vec4(
     }
     for (int col4 = tid; col4 < ncols4; col4 += block_size) {
         const float4 v = x4[col4];
-        if constexpr (do_multiply) {
+        if constexpr (do_multiply && do_add) {
+            const float4 m = mul4[col4];
+            const float4 a = add4[col4];
+            dst4[col4] = make_float4(scale * v.x * m.x + a.x, scale * v.y * m.y + a.y, scale * v.z * m.z + a.z, scale * v.w * m.w + a.w);
+        } else if constexpr (do_multiply) {
             const float4 m = mul4[col4];
             dst4[col4] = make_float4(scale * v.x * m.x, scale * v.y * m.y, scale * v.z * m.z, scale * v.w * m.w);
         } else {
@@ -583,6 +609,36 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
         const uint3 add_nchannels_packed = init_fastdiv_values(add_nchannels);
         const uint3 add_nsamples_packed  = init_fastdiv_values(add_nsamples);
+        if (mul_ncols == (uint32_t) ncols && add_ncols == (uint32_t) ncols &&
+            rms_norm_vec4_aligned(x, ncols, stride_row, stride_channel, stride_sample) &&
+            rms_norm_vec4_aligned(mul, ncols, mul_stride_row, mul_stride_channel, mul_stride_sample) &&
+            rms_norm_vec4_aligned(add, ncols, add_stride_row, add_stride_channel, add_stride_sample) &&
+            (((uintptr_t) dst) & 15u) == 0) {
+            const int ncols4 = ncols >> 2;
+            if (ncols4 <= 64) {
+                rms_norm_f32_vec4<WARP_SIZE, true, false, true><<<blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                    x, dst, ncols4, stride_row >> 2, stride_channel >> 2, stride_sample >> 2, eps,
+                    mul, mul_stride_row >> 2, mul_stride_channel >> 2, mul_stride_sample >> 2,
+                    mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, 1.0f,
+                    add, add_stride_row >> 2, add_stride_channel >> 2, add_stride_sample >> 2,
+                    add_nrows_packed, add_nchannels_packed, add_nsamples_packed);
+            } else if (ncols4 <= 512) {
+                rms_norm_f32_vec4<256, true, false, true><<<blocks_num, dim3(256, 1, 1), 32 * sizeof(float), stream>>>(
+                    x, dst, ncols4, stride_row >> 2, stride_channel >> 2, stride_sample >> 2, eps,
+                    mul, mul_stride_row >> 2, mul_stride_channel >> 2, mul_stride_sample >> 2,
+                    mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, 1.0f,
+                    add, add_stride_row >> 2, add_stride_channel >> 2, add_stride_sample >> 2,
+                    add_nrows_packed, add_nchannels_packed, add_nsamples_packed);
+            } else {
+                rms_norm_f32_vec4<512, true, false, true><<<blocks_num, dim3(512, 1, 1), 32 * sizeof(float), stream>>>(
+                    x, dst, ncols4, stride_row >> 2, stride_channel >> 2, stride_sample >> 2, eps,
+                    mul, mul_stride_row >> 2, mul_stride_channel >> 2, mul_stride_sample >> 2,
+                    mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, 1.0f,
+                    add, add_stride_row >> 2, add_stride_channel >> 2, add_stride_sample >> 2,
+                    add_nrows_packed, add_nchannels_packed, add_nsamples_packed);
+            }
+            return;
+        }
         if (ncols < 1024) {
             const dim3 block_dims(256, 1, 1);
             rms_norm_f32<256, true, true><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(

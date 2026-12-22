@@ -4919,6 +4919,9 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
+bool ggml_cuda_try_mul_mat_q4_k_multi(
+        ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n_proj);
+
 void ggml_cuda_mul_mat_q_moe_reduce(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * probs, const ggml_tensor * prior, ggml_tensor * dst);

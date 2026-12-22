@@ -3371,9 +3371,13 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src1->ne[1] <= MMVQ_DENSE_MAX_BATCH_SIZE &&
         ((mmq_tiles_est <= 16 && mmq_tiles_est * 4 <= nsm_sel) ||
          (src0->type == GGML_TYPE_Q8_0 && src0->ne[0] <= 512 && src0->ne[1] <= 2048));
+    // For Q4_K large matrices on Tensor Core GPUs, MMQ already beats MMVQ at batch >= 5 (1.3-1.8x faster at B=8).
+    const bool prefer_mmq_q4k_mid = GGML_CUDA_CC_IS_NVIDIA(cc_sel) && turing_mma_available(cc_sel) &&
+        src0->type == GGML_TYPE_Q4_K && src1->ne[1] > 4 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        mmq_tiles_est > 16;
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || use_ext_mmvq);
+        && ((src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !prefer_mmq_q4k_mid) || use_ext_mmvq);
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -5498,7 +5502,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             ctx.mmq_reuse.reset();
             if (!ctx.stream_capturing && cg && cg->n_nodes > 32) {
                 if (ctx.mmq_reuse.q8_buf == nullptr) {
-                    constexpr size_t kQ8DenseCap = 1024ULL << 10; // 1 MiB x 2 (fits K=8192 B=80)
+                    constexpr size_t kQ8DenseCap = 2048ULL << 10; // 2 MiB x 2 (fits K=8192 B=160)
                     constexpr size_t kQ8MoeCap   = 2560ULL << 10; // 2.5 MiB (MoE)
                     constexpr size_t kQ8Cap      = 2 * kQ8DenseCap + kQ8MoeCap;
                     void * p = nullptr;
@@ -6034,6 +6038,52 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     if (fused_mul_mat_vec) {
                         i += fused_node_count - 1;
                         continue;
+                    }
+
+                    if (node->op == GGML_OP_MUL_MAT &&
+                        node->src[0] != nullptr && node->src[1] != nullptr &&
+                        node->src[0]->type == GGML_TYPE_Q4_K &&
+                        node->src[1]->type == GGML_TYPE_F32 &&
+                        node->type == GGML_TYPE_F32 &&
+                        node->src[1]->ne[1] >= 5 &&
+                        node->src[0]->ne[0] >= 256 && (node->src[0]->ne[0] % 256) == 0 &&
+                        node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+                        node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                        node->src[0]->buffer && !ggml_cuda_buffer_is_split(node->src[0]->buffer) &&
+                        ggml_backend_buffer_get_usage(node->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                        ggml_tensor * multi_dsts[4];
+                        multi_dsts[0] = node;
+                        int n_multi = 1;
+                        const ggml_tensor * shared_src1 = node->src[1];
+                        while (n_multi < 4 && i + n_multi < cgraph->n_nodes) {
+                            ggml_tensor * nxt = cgraph->nodes[i + n_multi];
+                            if (!nxt || nxt->op != GGML_OP_MUL_MAT ||
+                                nxt->src[1] != shared_src1 ||
+                                nxt->src[0] == nullptr ||
+                                nxt->src[0]->type != GGML_TYPE_Q4_K ||
+                                nxt->type != GGML_TYPE_F32 ||
+                                nxt->src[0]->ne[0] != node->src[0]->ne[0] ||
+                                nxt->src[0]->ne[1] < 64 ||
+                                nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
+                                !nxt->src[0]->buffer || ggml_cuda_buffer_is_split(nxt->src[0]->buffer) ||
+                                ggml_backend_buffer_get_usage(nxt->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                                break;
+                            }
+                            bool alias = (nxt->data == shared_src1->data);
+                            for (int m = 0; m < n_multi && !alias; ++m) {
+                                if (nxt->src[0] == multi_dsts[m] || nxt->data == multi_dsts[m]->data) {
+                                    alias = true;
+                                }
+                            }
+                            if (alias) {
+                                break;
+                            }
+                            multi_dsts[n_multi++] = nxt;
+                        }
+                        if (n_multi >= 2 && ggml_cuda_try_mul_mat_q4_k_multi(*cuda_ctx, multi_dsts, n_multi)) {
+                            i += n_multi - 1;
+                            continue;
+                        }
                     }
 
                     if (node->op == GGML_OP_MUL) {
@@ -8817,7 +8867,7 @@ static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_dev_t dev, const void *
 
 struct ggml_cuda_layer_inp_interleave_args {
     const float * src[8];
-    int32_t       dst_row[128];
+    int32_t       dst_row[256];
     int           use_dst_row;
 };
 
@@ -8841,7 +8891,7 @@ static __global__ void ggml_cuda_interleave_layer_inp_f32_kernel(
 }
 
 struct ggml_cuda_layer_inp_gather_args {
-    int32_t src_row[128];
+    int32_t src_row[256];
 };
 
 static __global__ void ggml_cuda_gather_interleaved_f32_kernel(
@@ -8879,7 +8929,7 @@ static bool ggml_backend_cuda_layer_inp_interleave_f32(
         int n_taps, int n_tokens, int hidden, const int32_t * batch_idx_host,
         int row_offset, void * wait_consumed_event, void ** ready_event_io) {
     if (!backend || !ggml_backend_is_cuda(backend) || !dst_dev || !src_devs ||
-        n_taps <= 0 || n_taps > 8 || n_tokens <= 0 || n_tokens > 128 ||
+        n_taps <= 0 || n_taps > 8 || n_tokens <= 0 || n_tokens > 256 ||
         hidden <= 0 || (hidden & 3) != 0) {
         return false;
     }
@@ -8924,7 +8974,7 @@ static bool ggml_backend_cuda_layer_inp_gather_f32(
         void * wait_ready_event, int row_elems, const int32_t * rows_host,
         int n_rows, void ** consumed_event_io) {
     if (!dst_backend || !ggml_backend_is_cuda(dst_backend) || !dst_dev || !src_dev ||
-        row_elems <= 0 || (row_elems & 3) != 0 || n_rows <= 0 || n_rows > 128 || !rows_host) {
+        row_elems <= 0 || (row_elems & 3) != 0 || n_rows <= 0 || n_rows > 256 || !rows_host) {
         return false;
     }
     auto * cuda_ctx = (ggml_backend_cuda_context *) dst_backend->context;
