@@ -27,6 +27,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__FreeBSD__) && !defined(MAP_NORESERVE)
+#define MAP_NORESERVE 0
+#endif
+
 namespace ssd { namespace platform {
 
 size_t page_size() {

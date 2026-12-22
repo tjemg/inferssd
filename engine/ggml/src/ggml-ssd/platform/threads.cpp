@@ -36,6 +36,17 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#elif defined(__FreeBSD__)
+#include <climits>
+#include <pthread.h>
+#include <pthread_np.h>
+#include <sched.h>
+#include <sys/cpuset.h>
+#include <sys/sysctl.h>
+#include <sys/umtx.h>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
 #else
 #error "InferSSD platform layer: unsupported OS"
 #endif
@@ -212,6 +223,87 @@ void wake_all(const std::atomic<uint32_t> & word) noexcept {
         os_sync_wake_by_address_all(const_cast<std::atomic<uint32_t> *>(&word), sizeof(uint32_t),
                                     OS_SYNC_WAKE_BY_ADDRESS_NONE);
     }
+}
+
+#elif defined(__FreeBSD__)
+
+bool process_cpus(cpu_list & cpus, std::string * why) {
+    cpus.clear();
+    cpuset_t allowed;
+    CPU_ZERO(&allowed);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed) != 0) {
+        const int error = errno;
+        set_why(why, std::string("pthread_getaffinity_np: ") + std::strerror(error));
+        return false;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &allowed)) { cpus.push_back(cpu); }
+    }
+    return true;
+}
+
+bool current_thread_cpus(cpu_list & cpus, std::string * why) { return process_cpus(cpus, why); }
+
+pin_policy thread_pinning() { return pin_policy::exact; }
+
+bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus) {
+    if (cpus.empty()) { return true; }
+    cpuset_t wanted, actual;
+    CPU_ZERO(&wanted);
+    for (int cpu : cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
+        CPU_SET(cpu, &wanted);
+    }
+    return pthread_setaffinity_np(thread, sizeof(wanted), &wanted) == 0 &&
+        pthread_getaffinity_np(thread, sizeof(actual), &actual) == 0 && CPU_EQUAL(&wanted, &actual);
+}
+
+bool set_thread_role(thread_role) { return true; }
+
+int current_cpu() { return sched_getcpu(); }
+
+bool cpus_busy_ns(const cpu_list & cpus, uint64_t & busy_ns, uint64_t & tick_ns, std::string * why) {
+    size_t size = 0;
+    if (sysctlbyname("kern.cp_times", nullptr, &size, nullptr, 0) != 0 || size == 0) {
+        set_why(why, "kern.cp_times is not readable");
+        return false;
+    }
+    std::vector<long> times(size / sizeof(long));
+    if (sysctlbyname("kern.cp_times", times.data(), &size, nullptr, 0) != 0 ||
+            size / sizeof(long) != times.size()) {
+        set_why(why, "kern.cp_times changed while reading");
+        return false;
+    }
+    const long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) {
+        set_why(why, "no clock tick rate");
+        return false;
+    }
+    // FreeBSD reports five states per CPU: user, nice, sys, intr, idle.
+    constexpr size_t states = 5;
+    const size_t ncpu = times.size() / states;
+    uint64_t ticks = 0;
+    for (int cpu : cpus) {
+        if (cpu < 0 || size_t(cpu) >= ncpu) {
+            set_why(why, "a CPU beyond the processors the host reports");
+            return false;
+        }
+        const long * row = &times[size_t(cpu) * states];
+        ticks += uint64_t(row[0]) + uint64_t(row[1]) + uint64_t(row[2]) + uint64_t(row[3]);
+    }
+    tick_ns = uint64_t(1000000000 / hz);
+    busy_ns = ticks * tick_ns;
+    return true;
+}
+
+void wait_on(const std::atomic<uint32_t> & word, uint32_t expected) noexcept {
+    _umtx_op(const_cast<std::atomic<uint32_t> *>(&word), UMTX_OP_WAIT_UINT_PRIVATE,
+             static_cast<u_long>(expected), nullptr, nullptr);
+}
+
+void wake_all(const std::atomic<uint32_t> & word) noexcept {
+    _umtx_op(const_cast<std::atomic<uint32_t> *>(&word), UMTX_OP_WAKE_PRIVATE,
+             static_cast<u_long>(INT_MAX), nullptr, nullptr);
 }
 
 #elif defined(_WIN32)

@@ -16,6 +16,11 @@
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <sys/sysctl.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#include <sys/user.h>
+#include <unistd.h>
 #else
 #error "ledger-native is the macOS and Windows budget source; Linux uses ledger.h"
 #endif
@@ -265,7 +270,7 @@ bool job_limits(envelopes & out, const gpu_set & gpus) {
     return true;
 }
 
-#else // __APPLE__
+#elif defined(__APPLE__)
 
 bool process_use(uint64_t & bytes, const gpu_set &) {
     task_vm_info_data_t info{};
@@ -328,6 +333,59 @@ bool physical(uint64_t & bytes) {
     if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0 || size != sizeof(value) || !value) { return false; }
     bytes = value;
     return true;
+}
+
+bool job_limits(envelopes &, const gpu_set &) { return true; }
+
+#elif defined(__FreeBSD__)
+
+namespace {
+
+bool sysctl_u64(const char * name, uint64_t & value) {
+    uint64_t raw = 0;
+    size_t size = sizeof(raw);
+    if (sysctlbyname(name, &raw, &size, nullptr, 0) != 0) { return false; }
+    if (size == sizeof(uint32_t)) {
+        value = uint32_t(raw);
+        return true;
+    }
+    if (size == sizeof(uint64_t)) {
+        value = raw;
+        return true;
+    }
+    return false;
+}
+
+}
+
+bool process_use(uint64_t & bytes, const gpu_set &) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info {};
+    size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) { return false; }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) { return false; }
+    bytes = uint64_t(info.ki_rssize) * uint64_t(page);
+    return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
+    uint64_t free_pages = 0, inactive = 0, cache = 0, laundry = 0, page_size = 0;
+    if (!sysctl_u64("vm.stats.vm.v_free_count", free_pages) ||
+            !sysctl_u64("vm.stats.vm.v_inactive_count", inactive) ||
+            !sysctl_u64("vm.stats.vm.v_cache_count", cache) ||
+            !sysctl_u64("vm.stats.vm.v_laundry_count", laundry) ||
+            !sysctl_u64("vm.stats.vm.v_page_size", page_size) || !page_size) {
+        return false;
+    }
+    const uint64_t reclaimable = inactive + cache + laundry;
+    if (reclaimable_file) { *reclaimable_file = reclaimable * page_size; }
+    bytes = (free_pages + reclaimable) * page_size;
+    return true;
+}
+
+bool physical(uint64_t & bytes) {
+    return sysctl_u64("hw.physmem", bytes) && bytes != 0;
 }
 
 bool job_limits(envelopes &, const gpu_set &) { return true; }

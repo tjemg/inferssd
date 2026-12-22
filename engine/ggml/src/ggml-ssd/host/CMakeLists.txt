@@ -7,7 +7,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(ggml-ssd-host PUBLIC Threads::Threads ggml-base ggml-ssd-platform)
 set_target_properties(ggml-ssd-host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # The host budget sources: cgroup v2 and /proc on Linux (ledger.h), native ones on macOS and Windows.
-if (APPLE OR WIN32)
+if (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_sources(ggml-ssd-host PRIVATE ledger-native.cpp ledger-native.h)
     if (WIN32)
         target_link_libraries(ggml-ssd-host PUBLIC psapi)
