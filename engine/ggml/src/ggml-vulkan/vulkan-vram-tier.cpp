@@ -841,12 +841,12 @@ struct vk_tier {
     }
 
     // Headroom kept free on the primary discrete Vulkan DEVICE_LOCAL heap across prefill
-    // reservations and layer boundaries: matches max(watermark_low_mib, elastic_safety_mib)
-    // (vram.reserve_mib + driver_margin_mib = 384 MiB in production) so WDDM and RADV/TTM
-    // never page compute or resident decode buffers into host memory during long prefills.
+    // reservations and layer boundaries: matches watermark_low_mib (vram.reserve_mib + 256 MiB
+    // in production), preserving the 128 MiB hysteresis band below elastic_safety_mib (384 MiB)
+    // so WDDM and RADV/TTM avoid host paging without over-reclaiming resident prefill slots.
     size_t prefill_headroom_bytes() const {
         if (!watermark) { return 0; }
-        return std::max(watermark_low_mib, elastic_safety_mib) << 20;
+        return watermark_low_mib << 20;
     }
 
     size_t oom_reclaimer_headroom() {
@@ -3607,9 +3607,9 @@ struct vk_tier {
             size_t free_bytes = 0, total = 0;
             mem_info(&free_bytes, &total);
             // Demand-driven reclaims during prefill graph reservation or per-layer Vulkan
-            // scratch/pipeline growth can drop free VRAM below driver_margin_mib, causing
+            // scratch/pipeline growth can drop free VRAM below watermark_low_mib, causing
             // WDDM/RADV to page compute buffers into host memory. Restore prefill headroom
-            // before prefill compute runs (matching CUDA's phase_complete headroom policy).
+            // before prefill compute runs.
             if (!decode && watermark && quiescent()) {
                 const size_t headroom = prefill_headroom_bytes();
                 while (free_bytes < headroom && blocks.size() > 1) {

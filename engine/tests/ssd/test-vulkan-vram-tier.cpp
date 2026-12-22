@@ -1448,8 +1448,8 @@ int main() {
             // 11d: Sub-free allocation violating prefill headroom (Issue #804):
             // Sizes the probe directly against the selected DEVICE_LOCAL heap so the allocation
             // has zero raw deficit on that heap (excluding any secondary BAR aperture) yet would
-            // drain it below max(low_mib, margin_mib) (512 MiB) unless elastic blocks are reclaimed.
-            const size_t low = std::max(rec_opts.low_mib, rec_opts.margin_mib) << 20;
+            // drain it below watermark_low_mib (256 MiB) unless elastic blocks are reclaimed.
+            const size_t low = rec_opts.low_mib << 20;
             uint64_t slot_bytes = 0;
             for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
 
@@ -1516,7 +1516,7 @@ int main() {
             }
 
             // 11e: Simulate lazy scratch growth between layers. Once disarmed, only the
-            // next phase_complete(false) can restore prefill headroom (max(low_mib, margin_mib)).
+            // next phase_complete(false) can restore prefill headroom (watermark_low_mib).
             if (provider->api->begin(rtier, 3, 0, 0, err, sizeof(err)) ||
                 provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
             const size_t target = low * 3 / 4;
@@ -1571,7 +1571,7 @@ int main() {
                 two_opts.margin_mib = 512;
                 two_opts.high_mib = 640;
                 two_opts.max_slots = 32; // exactly 2 blocks of 16 slots (~408 MiB each on big_layout)
-                const size_t two_headroom = std::max(two_opts.low_mib, two_opts.margin_mib) << 20;
+                const size_t two_headroom = two_opts.low_mib << 20;
                 void * tier2 = provider->testing->create(UINT64_MAX, &two_opts, err, sizeof(err));
                 if (!tier2) {
                     for (auto * b : fillers) { ggml_backend_buffer_free(b); }
