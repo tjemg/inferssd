@@ -1555,8 +1555,8 @@ int main() {
                 const size_t max_chunk = std::min(buft_max, size_t(1024ull << 20));
                 while (true) {
                     const size_t cur_free = query_heap_free();
-                    if (cur_free <= (1184ull << 20)) { break; }
-                    size_t chunk = cur_free - (1136ull << 20);
+                    if (cur_free <= (1368ull << 20)) { break; }
+                    size_t chunk = cur_free - (1352ull << 20);
                     chunk = std::min(chunk, max_chunk);
                     chunk = (chunk / (1ull << 20)) * (1ull << 20);
                     if (chunk < (16ull << 20)) { break; }
@@ -1570,7 +1570,7 @@ int main() {
                 two_opts.safety_mib = 512;
                 two_opts.margin_mib = 512;
                 two_opts.high_mib = 640;
-                two_opts.max_slots = 16; // exactly 2 blocks of 8 slots (~204 MiB each on big_layout)
+                two_opts.max_slots = 32; // exactly 2 blocks of 16 slots (~408 MiB each on big_layout)
                 const size_t two_headroom = std::max(two_opts.low_mib, two_opts.margin_mib) << 20;
                 void * tier2 = provider->testing->create(UINT64_MAX, &two_opts, err, sizeof(err));
                 if (!tier2) {
@@ -1591,11 +1591,11 @@ int main() {
                     fail(err);
                 }
                 const size_t free_two = query_heap_free();
-                const size_t block_bytes = 8 * size_t(slot_bytes);
-                if (slots_two == 16 && free_two > (256ull << 20) && free_two < (860ull << 20) &&
-                        block_bytes > (128ull << 20)) {
-                    // 11f-1: Soft headroom deficit (512 - 128 = 384 MiB > 1 block ~204 MiB) with zero raw deficit.
-                    const size_t soft_need = ((free_two - (128ull << 20)) / (1ull << 20)) * (1ull << 20);
+                const size_t block_bytes = 16 * size_t(slot_bytes);
+                if (slots_two == 32 && free_two > (256ull << 20) && free_two < (1100ull << 20) &&
+                        block_bytes > (256ull << 20)) {
+                    // 11f-1: Soft headroom deficit (512 - 64 = 448 MiB > 1 block ~408 MiB) with zero raw deficit.
+                    const size_t soft_need = ((free_two - (64ull << 20)) / (1ull << 20)) * (1ull << 20);
                     if (soft_need > 0 && soft_need < free_two && soft_need <= buft_max &&
                             (two_headroom - (free_two - soft_need)) > block_bytes) {
                         if (provider->api->begin(tier2, 1, 0, 0, err, sizeof(err))) {
@@ -1612,10 +1612,10 @@ int main() {
                             fail("two-block soft headroom allocation failed");
                         }
                         ggml_backend_buffer_free(soft_buf);
-                        if (slots_after_soft != 8) {
+                        if (slots_after_soft != 16) {
                             provider->api->destroy(tier2);
                             for (auto * b : fillers) { ggml_backend_buffer_free(b); }
-                            std::fprintf(stderr, "two-block soft headroom left %d slots (expected 8)\n", slots_after_soft);
+                            std::fprintf(stderr, "two-block soft headroom left %d slots (expected 16)\n", slots_after_soft);
                             fail("headroom-only reclamation consumed the final elastic block");
                         }
                         if (provider->elastic->phase_complete(tier2, 1, err, sizeof(err))) {
@@ -1624,7 +1624,7 @@ int main() {
                             fail(err);
                         }
 
-                        // 11f-2: Hard raw shortfall exceeding 1 block (> 204 MiB) must consume both blocks.
+                        // 11f-2: Hard raw shortfall exceeding 1 block (> 408 MiB) must consume both blocks.
                         int slots_before_hard = 0;
                         if (provider->elastic->preload_slots(tier2, &slots_before_hard, err, sizeof(err))) {
                             provider->api->destroy(tier2);
@@ -1632,8 +1632,8 @@ int main() {
                             fail(err);
                         }
                         const size_t free_hard = query_heap_free();
-                        const size_t hard_need = ((free_hard + block_bytes + (64ull << 20)) / (1ull << 20)) * (1ull << 20);
-                        if (slots_before_hard == 16 && hard_need <= buft_max) {
+                        const size_t hard_need = ((free_hard + block_bytes + (32ull << 20)) / (1ull << 20)) * (1ull << 20);
+                        if (slots_before_hard == 32 && hard_need <= buft_max) {
                             if (provider->api->begin(tier2, 2, 0, 0, err, sizeof(err))) {
                                 provider->api->destroy(tier2);
                                 for (auto * b : fillers) { ggml_backend_buffer_free(b); }
@@ -1654,16 +1654,25 @@ int main() {
                                 std::fprintf(stderr, "two-block hard shortfall left %d slots (expected 0)\n", slots_after_hard);
                                 fail("hard raw shortfall did not reclaim final elastic block");
                             }
-                            std::printf("  PASS two_block_reclaim_boundary (soft: 16 -> %d slots, hard: 16 -> %d slots)\n",
+                            std::printf("  PASS two_block_reclaim_boundary (soft: 32 -> %d slots, hard: 32 -> %d slots)\n",
                                 slots_after_soft, slots_after_hard);
+                        } else {
+                            std::printf("  SKIP two_block_reclaim_boundary (slots_before_hard=%d, hard_need=%.0f MiB, buft_max=%.0f MiB)\n",
+                                slots_before_hard, hard_need / 1048576.0, buft_max / 1048576.0);
                         }
+                    } else {
+                        std::printf("  SKIP two_block_reclaim_boundary (soft_need=%.0f MiB, free_two=%.0f MiB)\n",
+                            soft_need / 1048576.0, free_two / 1048576.0);
                     }
+                } else {
+                    std::printf("  SKIP two_block_reclaim_boundary (slots_two=%d, free_two=%.0f MiB)\n",
+                        slots_two, free_two / 1048576.0);
                 }
                 provider->api->destroy(tier2);
 
                 // 11g: Multi-chunk prompt re-arm preserves displaced capacity for regrown reuse gating (F7):
-                // Chunk 1 shrinks 16 -> 8 slots, disarms via phase_complete(false), then Chunk 2 re-arms
-                // with zero further shrinkage; decode regrowth 8 -> 16 must mark all 8 restored slots so
+                // Chunk 1 shrinks 32 -> 16 slots, disarms via phase_complete(false), then Chunk 2 re-arms
+                // with zero further shrinkage; decode regrowth 16 -> 32 must mark all 16 restored slots so
                 // a cold 1-hit miss is rejected under priced admission while a 2nd hit is admitted.
                 {
                     ssd::gpu::testing::tier_options mc_opts = two_opts;
@@ -1695,13 +1704,13 @@ int main() {
                     }
                     const uint64_t cap_init = provider->policy->device_bytes(tier3);
                     const size_t free_mc = query_heap_free();
-                    if (slots_mc == 16 && cap_init > 0 && free_mc > (256ull << 20)) {
+                    if (slots_mc == 32 && cap_init > 0 && free_mc > (256ull << 20)) {
                         const size_t r0 = size_t(big_layout.formats.front().role[0].bytes);
                         const size_t r1 = size_t(big_layout.formats.front().role[1].bytes);
                         const size_t r2 = size_t(big_layout.formats.front().role[2].bytes);
                         std::vector<uint8_t> z0(r0, 0), z1(r1, 0), z2(r2, 0);
-                        std::vector<ssd_vram_request> init_reqs(16);
-                        for (int e = 0; e < 16; ++e) {
+                        std::vector<ssd_vram_request> init_reqs(32);
+                        for (int e = 0; e < 32; ++e) {
                             init_reqs[size_t(e)] = make_request(0, e, 1.0f, r0, r1, r2);
                             int copied = 0;
                             if (provider->elastic->preload(tier3, &init_reqs[size_t(e)],
@@ -1710,30 +1719,27 @@ int main() {
                                 fail("multi-chunk regrown fixture failed to preload initial slots");
                             }
                         }
-                        // Execute two decode tokens so all 16 slots become valid non-preloaded decode entries
+                        // Execute four decode tokens so all 32 slots become valid non-preloaded decode entries
                         // and adaptive admission becomes priced (resident_us_per_expert > 0, ram_us > 0).
                         std::vector<float> big_x(4096, 0.25f), big_out(8 * 4096, 0.0f);
                         int hit_slots[8] = {};
-                        if (provider->api->begin(tier3, 1, 1, 1, err, sizeof(err)) ||
-                            provider->format->prepare(tier3, init_reqs.data(), 8, hit_slots, err, sizeof(err)) ||
-                            provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
-                            provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
-                            cleanup_t3();
-                            fail(err);
-                        }
-                        provider->policy->set_miss_cost(tier3, 50000.0, 100000.0);
-                        if (provider->api->begin(tier3, 1, 2, 1, err, sizeof(err)) ||
-                            provider->format->prepare(tier3, init_reqs.data() + 8, 8, hit_slots, err, sizeof(err)) ||
-                            provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
-                            provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
-                            cleanup_t3();
-                            fail(err);
+                        for (int tok = 0; tok < 4; ++tok) {
+                            if (tok == 1) {
+                                provider->policy->set_miss_cost(tier3, 50000.0, 100000.0);
+                            }
+                            if (provider->api->begin(tier3, 1, uint64_t(tok + 1), 1, err, sizeof(err)) ||
+                                provider->format->prepare(tier3, init_reqs.data() + size_t(tok) * 8, 8, hit_slots, err, sizeof(err)) ||
+                                provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
+                                provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
                         }
 
-                        // Chunk 1: reclaim 1 block (16 -> 8 slots), then disarm prefill.
+                        // Chunk 1: reclaim 1 block (32 -> 16 slots), then disarm prefill.
                         const size_t free_c1 = query_heap_free();
                         const size_t c1_need = std::min<size_t>(buft_max,
-                            size_t(((free_c1 > (128ull << 20) ? free_c1 - (128ull << 20) : 0) / (1ull << 20)) * (1ull << 20)));
+                            size_t(((free_c1 > (64ull << 20) ? free_c1 - (64ull << 20) : 0) / (1ull << 20)) * (1ull << 20)));
                         if (c1_need > 0 && c1_need < free_c1 && (two_headroom - (free_c1 - c1_need)) > block_bytes) {
                             if (provider->api->begin(tier3, 1, 0, 0, err, sizeof(err))) {
                                 cleanup_t3();
@@ -1753,7 +1759,7 @@ int main() {
                             if (cap_c1 != cap_init / 2) {
                                 ggml_backend_buffer_free(c1_buf);
                                 cleanup_t3();
-                                fail("multi-chunk chunk-1 did not shrink from 16 to 8 slots");
+                                fail("multi-chunk chunk-1 did not shrink from 32 to 16 slots");
                             }
 
                             // Chunk 2: re-arm prefill on the same prompt without any further shrinkage.
@@ -1770,7 +1776,7 @@ int main() {
                                 fail("multi-chunk chunk-2 unexpectedly changed slot capacity");
                             }
 
-                            // Release chunk-1 pressure and regrow 8 -> 16 slots at decode transition.
+                            // Release chunk-1 pressure and regrow 16 -> 32 slots at decode transition.
                             ggml_backend_buffer_free(c1_buf);
                             if (provider->elastic->phase_complete(tier3, 1, err, sizeof(err))) {
                                 cleanup_t3();
@@ -1782,16 +1788,16 @@ int main() {
                                 cleanup_t3();
                                 fail(err);
                             }
-                            if (cap_regrown != cap_init || empty_after_grow != 8) {
+                            if (cap_regrown != cap_init || empty_after_grow != 16) {
                                 cleanup_t3();
-                                fail("multi-chunk decode regrowth did not restore 8 empty slots");
+                                fail("multi-chunk decode regrowth did not restore 16 empty slots");
                             }
 
-                            // Token 3: cold 1-hit miss must be rejected on regrown empty slots.
-                            const int32_t cold_id = 20;
+                            // Token 5: cold 1-hit miss must be rejected on regrown empty slots.
+                            const int32_t cold_id = 40;
                             const ssd_vram_request cold_req = make_request(0, cold_id, 1.0f, r0, r1, r2);
                             int cold_slot = -1;
-                            if (provider->api->begin(tier3, 1, 3, 1, err, sizeof(err)) ||
+                            if (provider->api->begin(tier3, 1, 5, 1, err, sizeof(err)) ||
                                 provider->format->prepare(tier3, &cold_req, 1, &cold_slot, err, sizeof(err)) ||
                                 provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
                                 provider->api->admit(tier3, &cold_req, z0.data(), z1.data(), z2.data(), 0, err, sizeof(err)) ||
@@ -1801,19 +1807,19 @@ int main() {
                             }
                             uint8_t cold_held = 0;
                             provider->residency->held(tier3, 0, &cold_id, 1, &cold_held);
-                            int32_t init_ids[16];
-                            uint8_t init_held[16] = {};
-                            for (int e = 0; e < 16; ++e) { init_ids[e] = e; }
-                            provider->residency->held(tier3, 0, init_ids, 16, init_held);
+                            int32_t init_ids[32];
+                            uint8_t init_held[32] = {};
+                            for (int e = 0; e < 32; ++e) { init_ids[e] = e; }
+                            provider->residency->held(tier3, 0, init_ids, 32, init_held);
                             int surviving_after_cold = 0;
-                            for (int e = 0; e < 16; ++e) { surviving_after_cold += init_held[e] != 0; }
-                            if (cold_held != 0 || surviving_after_cold != 8) {
+                            for (int e = 0; e < 32; ++e) { surviving_after_cold += init_held[e] != 0; }
+                            if (cold_held != 0 || surviving_after_cold != 16) {
                                 cleanup_t3();
                                 fail("multi-chunk regrown slot admitted a cold 1-hit miss after prefill re-arm");
                             }
 
-                            // Token 4: 2nd hit (reuse) must be admitted into a regrown empty slot without eviction.
-                            if (provider->api->begin(tier3, 1, 4, 1, err, sizeof(err)) ||
+                            // Token 6: 2nd hit (reuse) must be admitted into a regrown empty slot without eviction.
+                            if (provider->api->begin(tier3, 1, 6, 1, err, sizeof(err)) ||
                                 provider->format->prepare(tier3, &cold_req, 1, &cold_slot, err, sizeof(err)) ||
                                 provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
                                 provider->api->admit(tier3, &cold_req, z0.data(), z1.data(), z2.data(), 0, err, sizeof(err)) ||
@@ -1823,14 +1829,14 @@ int main() {
                             }
                             uint8_t reuse_held = 0;
                             provider->residency->held(tier3, 0, &cold_id, 1, &reuse_held);
-                            provider->residency->held(tier3, 0, init_ids, 16, init_held);
+                            provider->residency->held(tier3, 0, init_ids, 32, init_held);
                             int surviving_after_reuse = 0;
-                            for (int e = 0; e < 16; ++e) { surviving_after_reuse += init_held[e] != 0; }
-                            if (reuse_held != 1 || surviving_after_reuse != 8) {
+                            for (int e = 0; e < 32; ++e) { surviving_after_reuse += init_held[e] != 0; }
+                            if (reuse_held != 1 || surviving_after_reuse != 16) {
                                 cleanup_t3();
                                 fail("multi-chunk regrown slot did not admit reused miss into a regrown empty slot");
                             }
-                            std::printf("  PASS multi_chunk_regrown_reuse_gate (slots 16 -> 8 -> 8 -> 16, cold_held=%d, reuse_held=%d, kept=%d)\n",
+                            std::printf("  PASS multi_chunk_regrown_reuse_gate (slots 32 -> 16 -> 16 -> 32, cold_held=%d, reuse_held=%d, kept=%d)\n",
                                 int(cold_held), int(reuse_held), surviving_after_reuse);
                         } else {
                             std::printf("  SKIP multi_chunk_regrown_reuse_gate (free_c1=%.0f MiB)\n", free_c1 / 1048576.0);

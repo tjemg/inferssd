@@ -110,7 +110,7 @@ struct rolling_samples {
 
 struct vk_tier {
     const tier_options configuration;
-    static constexpr size_t   default_block_slots = 8;
+    static constexpr size_t   default_block_slots = 16;
     // Keep 384 MiB of Vulkan driver/graph headroom so RADV/TTM and WDDM do not
     // spill decode scratch or staging buffers to host GTT when VRAM is >99% full.
     static constexpr size_t   driver_margin_mib = 384;
@@ -119,7 +119,7 @@ struct vk_tier {
 
     uint64_t budget = 0, epoch = 0, token = 0, capacity_bytes = 0, safety_bytes = 0;
     uint64_t gpu_hits = 0, cpu_requests = 0, uploads = 0, upload_bytes = 0, borrowed_uploads = 0;
-    uint64_t decode_empty_fills = 0, decode_regrown_fills = 0, decode_replacement_uploads = 0, decode_repeat_uploads = 0;
+    uint64_t decode_empty_fills = 0, decode_regrown_fills = 0, decode_replacement_uploads = 0;
     double   upload_us = 0, compute_us = 0;
     bool     active = false, have_token = false, async_upload = false;
     bool     keep_across_requests = false, timing = false;
@@ -173,7 +173,6 @@ struct vk_tier {
     std::vector<slot_location> slot_locations;
     std::vector<uint8_t>       slot_is_regrown;
     std::vector<uint8_t>       prepare_admission_kind;
-    std::set<std::pair<int32_t, int32_t>> decode_uploaded_keys;
 
     // Lock ordering: ALWAYS acquire lifecycle_mutex before mutex.
     std::mutex lifecycle_mutex;
@@ -348,7 +347,6 @@ struct vk_tier {
         bool borrow = false;
         const expert_format * fmt = nullptr;
         uint8_t kind = 0;
-        bool repeat = false;
     };
     std::deque<upload_job> upload_jobs;
 
@@ -399,7 +397,6 @@ struct vk_tier {
         bool started = false, completed = false, aborted = false;
         const expert_format * fmt = nullptr;
         uint8_t kind = 0;
-        bool repeat = false;
     };
     std::deque<deferred_job> deferred;
     size_t   deferred_capacity = 32, deferred_peak = 0;
@@ -664,7 +661,7 @@ struct vk_tier {
             "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f "
             "prefill_layers=%llu prefill_batches=%llu prefill_x_up_ms=%.1f prefill_fill_ms=%.1f "
             "prefill_comp_ms=%.1f prefill_d2h_ms=%.1f prefill_cpu_add_ms=%.1f prefill_out_add_ms=%.1f "
-            "empty_fills=%llu regrown_fills=%llu replacement_uploads=%llu repeat_uploads=%llu demote_us=%.0f\n",
+            "empty_fills=%llu regrown_fills=%llu replacement_uploads=%llu demote_us=%.0f\n",
             reason, device, int(is_rebar), slot_locations.size(), blocks.size(),
             (unsigned long long) capacity_bytes, (unsigned long long) gpu_hits,
             (unsigned long long) cpu_requests, (unsigned long long) uploads,
@@ -677,7 +674,7 @@ struct vk_tier {
             prefill_x_up_us_total / 1e3, prefill_fill_us_total / 1e3, prefill_comp_us_total / 1e3,
             prefill_d2h_us_total / 1e3, prefill_cpu_add_us_total / 1e3, prefill_out_add_us_total / 1e3,
             (unsigned long long) decode_empty_fills, (unsigned long long) decode_regrown_fills,
-            (unsigned long long) decode_replacement_uploads, (unsigned long long) decode_repeat_uploads,
+            (unsigned long long) decode_replacement_uploads,
             dem_us);
     }
 
@@ -1190,28 +1187,17 @@ struct vk_tier {
         return slots_within(0, usable, logical_max, global);
     }
 
-    size_t compute_block_slots(size_t slot_limit, size_t total_bytes) const {
-        // Keep Vulkan allocation count well below maxMemoryAllocationCount (4096) even on
-        // large VRAM GPUs, while sizing against VRAM-achievable slots (not the full model's
-        // logical expert count) so elastic blocks stay fine-grained (8 slots on 16-32 GiB GPUs).
-        size_t cap = slot_limit;
-        if (total_bytes > 0 && stride > 0) {
-            cap = std::min(cap, std::max<size_t>(1, size_t(total_bytes / stride)));
-        }
-        size_t count = std::max<size_t>(default_block_slots, (cap + 511) / 512);
-        if (stride > 0 && buft_max_size >= stride) {
-            count = std::min(count, std::max<size_t>(1, buft_max_size / stride));
-        } else {
-            count = 1;
-        }
-        return count;
-    }
-
-    void configure_elastic(bool global, size_t logical_max, size_t total_bytes) {
+    void configure_elastic(bool global, size_t logical_max) {
         elastic_active = elastic_requested && global && keep_across_requests;
         max_slots = logical_max;
         if (elastic_max_slots) { max_slots = std::min(max_slots, std::max(base_slots, elastic_max_slots)); }
-        block_slots = compute_block_slots(max_slots, total_bytes);
+        // Keep Vulkan allocation count well below maxMemoryAllocationCount (4096) even on large VRAM GPUs.
+        block_slots = std::max<size_t>(default_block_slots, (max_slots + 511) / 512);
+        if (stride > 0 && buft_max_size >= stride) {
+            block_slots = std::min(block_slots, std::max<size_t>(1, buft_max_size / stride));
+        } else {
+            block_slots = 1;
+        }
         if (!elastic_active) { return; }
         blocks.reserve((max_slots + block_slots - 1) / block_slots + 1);
         slot_locations.reserve(max_slots);
@@ -1763,7 +1749,12 @@ struct vk_tier {
         const size_t logical_max = active_priority.size() * size_t(n_experts);
         const bool global = configuration.global;
         // Pre-compute block_slots before initial_slots so automatic budget starts cleanly.
-        block_slots = compute_block_slots(logical_max, total);
+        block_slots = std::max<size_t>(default_block_slots, (logical_max + 511) / 512);
+        if (stride > 0 && buft_max_size >= stride) {
+            block_slots = std::min(block_slots, std::max<size_t>(1, buft_max_size / stride));
+        } else {
+            block_slots = 1;
+        }
         const size_t count = initial_slots(free_bytes, logical_max, global);
         if (!count) { throw std::runtime_error("Vulkan VRAM budget fits zero expert slots"); }
         base_slots = count;
@@ -1786,7 +1777,7 @@ struct vk_tier {
         }
         saved_heat.clear();
         saved_heat_step = 0;
-        configure_elastic(global, logical_max, total);
+        configure_elastic(global, logical_max);
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if (!allocate_base(auto_elastic)) {
@@ -3219,7 +3210,6 @@ struct vk_tier {
         if (job.kind == 2) { ++decode_regrown_fills; ++decode_empty_fills; }
         else if (job.kind == 1) { ++decode_empty_fills; }
         else { ++decode_replacement_uploads; }
-        if (job.repeat) { ++decode_repeat_uploads; }
         upload_us += us;
         upload_us_per_expert = upload_us_per_expert > 0.0 ? 0.9 * upload_us_per_expert + 0.1 * us : us;
         pageable_copies.add(double(bytes) / 1e6, us);
@@ -3319,7 +3309,6 @@ struct vk_tier {
                 const void * data[3] = { next_deferred->data[0], next_deferred->data[1], next_deferred->data[2] };
                 const expert_format * fmt = next_deferred->fmt;
                 const uint8_t kind = next_deferred->kind;
-                const bool repeat = next_deferred->repeat;
                 lock.unlock();
 
                 std::string err;
@@ -3341,7 +3330,6 @@ struct vk_tier {
                     if (kind == 2) { ++decode_regrown_fills; ++decode_empty_fills; }
                     else if (kind == 1) { ++decode_empty_fills; }
                     else { ++decode_replacement_uploads; }
-                    if (repeat) { ++decode_repeat_uploads; }
                     upload_bytes += bytes;
                     upload_us += us;
                     upload_us_per_expert = upload_us_per_expert > 0.0
@@ -3676,7 +3664,6 @@ struct vk_tier {
             slot_locations.clear();
             slot_is_regrown.clear();
             prepare_admission_kind.clear();
-            decode_uploaded_keys.clear();
             saved_heat.clear();
             saved_heat_step = 0;
             if (homed_dirty) {
@@ -3946,9 +3933,8 @@ struct vk_tier {
             check_payload(data, now(), "invalid Vulkan VRAM admission source");
             const uint8_t kind = j < prepare_admission_kind.size() ? prepare_admission_kind[j] : 0;
             if (size_t(slot) < slot_is_regrown.size()) { slot_is_regrown[size_t(slot)] = 0; }
-            const bool repeat = !decode_uploaded_keys.emplace(r.layer, r.expert).second;
             upload_job job{ j, slot, slot_locations.at(size_t(slot)), { data[0], data[1], data[2] }, borrow, &now(),
-                            kind, repeat };
+                            kind };
             if (async_upload) {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -4399,10 +4385,9 @@ struct vk_tier {
                 table->reserve_upload(j);
                 const uint8_t kind = j < prepare_admission_kind.size() ? prepare_admission_kind[j] : 0;
                 if (size_t(slot) < slot_is_regrown.size()) { slot_is_regrown[size_t(slot)] = 0; }
-                const bool repeat = !decode_uploaded_keys.emplace(r.layer, r.expert).second;
                 deferred.push_back({
                     ++deferred_sequence, slot, slot_locations.at(size_t(slot)), table->requests[j],
-                    { data[0], data[1], data[2] }, false, false, false, &now(), kind, repeat
+                    { data[0], data[1], data[2] }, false, false, false, &now(), kind
                 });
                 ++deferred_uploads;
                 deferred_peak = std::max(deferred_peak, deferred.size());
