@@ -1546,9 +1546,9 @@ int main() {
                         pressured / 1048576.0, restored / 1048576.0, before, after);
                 }
 
-                // 11f: Post-prefill decode regrowth reuse filtering, two-chunk prompt re-arm
-                // savings enforcement (F4), and first-transfer byte-budget enforcement (F2/N3) —
-                // deterministic without sleeps or link-speed thresholds.
+                // 11f: Post-prefill decode regrowth reuse filtering and two-chunk prompt re-arm
+                // savings enforcement (F4) — deterministic without sleeps or link-speed thresholds
+                // (first-transfer byte-budget enforcement is verified in test-kv-dynamic-q8.cpp).
                 if (provider->policy && provider->policy->set_ram_fetch && provider->host &&
                         after < before && after / 16 < 126) {
                     const size_t r0 = big_layout.formats.front().role[0].bytes;
@@ -1602,9 +1602,9 @@ int main() {
                         return 1;
                     }, &rf);
 
-                    // 11f-1: Selective reuse filtering (before decode costs are measured):
-                    // hot un-seeded expert 127 (heat ~= 0.99) is refilled while low-reuse expert 128
-                    // (heat ~= 0.502 < 0.625) is skipped.
+                    // 11f-1 (F1): Before decode costs are measured (first prompt), synchronous refill
+                    // MUST skip speculative copies so async deferred uploads fill regrown slots off
+                    // the decode critical path.
                     if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
                         provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
                         provider->policy->set_ram_holds(rtier, nullptr, nullptr);
@@ -1614,28 +1614,35 @@ int main() {
                     uint8_t held_hot = 0, held_cold = 0;
                     provider->residency->held(rtier, 0, &rf.hot_expert, 1, &held_hot);
                     provider->residency->held(rtier, 0, &rf.cold_expert, 1, &held_cold);
-                    if (rf.fetches != 1 || !held_hot || held_cold) {
+                    if (rf.fetches != 0 || held_hot || held_cold) {
                         provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
                         provider->policy->set_ram_holds(rtier, nullptr, nullptr);
                         provider->api->destroy(rtier);
-                        fail("post-prefill refill did not selectively refill hot expert and skip low-reuse expert");
+                        fail("post-prefill refill speculatively copied before decode costs were measured");
                     }
 
-                    // 11f-2 (F4): Two-chunk same-prompt re-arm preserves active_per_token and rejects
-                    // a hot candidate (heat = 0.75, 24/4096 routes over 512 tokens) whose expected
-                    // reuse savings fall short of measured copy cost.
-                    // Run one resident decode step on expert 127 so resident_us_per_expert is measured.
+                    // Measure resident decode cost on a preloaded expert so subsequent refill phases
+                    // evaluate measured ram_saving against measured copy cost.
+                    int preloaded_ok = 0;
+                    if (provider->elastic->preload(rtier, &reqs[0],
+                            rf.role_buf.data(), rf.role_buf.data(), rf.role_buf.data(),
+                            &preloaded_ok, err, sizeof(err)) || !preloaded_ok) {
+                        provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                        provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                        provider->api->destroy(rtier);
+                        fail("refill test failed to preload expert 0 for resident decode cost calibration");
+                    }
                     std::vector<float> big_x(4096, 0.01f), big_out(4096, 0.0f);
                     int dec_slot = -1;
                     if (provider->api->begin(rtier, 4, 1, 1, err, sizeof(err)) ||
-                        provider->format->prepare(rtier, &rf.hot_req, 1, &dec_slot, err, sizeof(err)) ||
+                        provider->format->prepare(rtier, &reqs[0], 1, &dec_slot, err, sizeof(err)) ||
                         dec_slot < 0 ||
                         provider->format->launch(rtier, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
                         provider->api->finish(rtier, big_out.data(), big_out.size(), err, sizeof(err))) {
                         provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
                         provider->policy->set_ram_holds(rtier, nullptr, nullptr);
                         provider->api->destroy(rtier);
-                        fail("two-chunk refill test failed to measure resident decode cost");
+                        fail("refill test failed to measure resident decode cost");
                     }
                     double res_us = 0.0, host_us = 0.0;
                     provider->host->costs(rtier, &res_us, &host_us);
@@ -1644,12 +1651,56 @@ int main() {
                     const double est_copy_us = hc.pageable_us_per_mb > 0.0
                         ? (double(r0 + r1 + r2) / 1e6) * hc.pageable_us_per_mb
                         : 1000.0;
-                    // Set ram_saving strictly below est_copy_us / 3.0 so 3 expected hits fall short.
+
+                    // 11f-2: Priced selective reuse filtering (once decode costs are measured):
+                    // with profitable ram_saving, hot un-seeded expert 127 (heat ~= 0.99, ~1.0 expected
+                    // hit at half_life = 4.0) is refilled while low-reuse expert 128 (heat ~= 0.502 < 0.625)
+                    // is skipped.
+                    const double profitable_saving = std::max(10.0, est_copy_us * 4.0);
+                    provider->policy->set_miss_cost(rtier, res_us + profitable_saving, res_us + profitable_saving * 10.0);
+                    const size_t avail_c1 = query_heap_free();
+                    if (avail_c1 >= margin && avail_c1 - target <= buft_max) {
+                        if (provider->api->begin(rtier, 5, 0, 0, err, sizeof(err)) ||
+                            provider->elastic->reserve_pass(rtier, 512, err, sizeof(err)) ||
+                            provider->prefill->seed_routes(rtier, routes.data(), 256, err, sizeof(err)) ||
+                            provider->prefill->prepare(rtier, reqs.data(), 256, prefill_slots.data(), err, sizeof(err))) {
+                            provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                            provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                            provider->api->destroy(rtier);
+                            fail(err);
+                        }
+                        (void) provider->prefill->cancel(rtier, err, sizeof(err));
+                        ggml_backend_buffer_t s1 = ggml_backend_buft_alloc_buffer(dev_buft, avail_c1 - target);
+                        if (!s1) { fail("priced refill test scratch alloc failed"); }
+                        if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
+                        ggml_backend_buffer_free(s1);
+                        if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                            provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                            provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                            provider->api->destroy(rtier);
+                            fail(err);
+                        }
+                        held_hot = held_cold = 0;
+                        provider->residency->held(rtier, 0, &rf.hot_expert, 1, &held_hot);
+                        provider->residency->held(rtier, 0, &rf.cold_expert, 1, &held_cold);
+                        if (rf.fetches != 1 || !held_hot || held_cold) {
+                            provider->policy->set_ram_fetch(rtier, nullptr, nullptr);
+                            provider->policy->set_ram_holds(rtier, nullptr, nullptr);
+                            provider->api->destroy(rtier);
+                            fail("priced post-prefill refill did not selectively refill hot expert and skip low-reuse expert");
+                        }
+                    }
+
+                    // 11f-3 (F4): Two-chunk same-prompt re-arm preserves active_per_token and rejects
+                    // a hot candidate (heat = 0.75, 24/4096 routes over 512 tokens) whose expected
+                    // reuse savings fall short of measured copy cost.
+                    // The fixture inherits half_life = 4.0 -> expected_hits = rel * (8 / 256) * 4 = 0.1875.
+                    // Set ram_saving strictly below est_copy_us / 0.1875 so expected savings fall short.
                     const double tiny_saving = std::max(1.0, est_copy_us * 0.05);
                     provider->policy->set_miss_cost(rtier, res_us + tiny_saving, res_us + tiny_saving * 10.0);
 
                     // Chunk 1 of prompt: total_routes = 4096 over 512 tokens (active_per_token = 8.0).
-                    // Expert 126 gets 24 routes -> rel = 1.5, un-seeded heat = 0.75 (3 expected hits).
+                    // Expert 126 gets 24 routes -> rel = 1.5, un-seeded heat = 0.75 (0.1875 expected hits).
                     std::vector<int32_t> c_routes(256, 0);
                     for (int e = 0; e < 126; ++e) { c_routes[size_t(e)] = 32; } // 4032
                     c_routes[126] = 24; // total = 4056
@@ -1659,7 +1710,7 @@ int main() {
                     rf.cold_expert = -1;
                     rf.fetches = 0;
 
-                    if (provider->api->begin(rtier, 5, 0, 0, err, sizeof(err)) ||
+                    if (provider->api->begin(rtier, 6, 0, 0, err, sizeof(err)) ||
                         provider->elastic->reserve_pass(rtier, 512, err, sizeof(err)) ||
                         provider->prefill->seed_routes(rtier, c_routes.data(), 256, err, sizeof(err)) ||
                         provider->prefill->prepare(rtier, reqs.data(), 256, prefill_slots.data(), err, sizeof(err))) {
@@ -1679,7 +1730,7 @@ int main() {
                     // Chunk 2 re-arm of the SAME prompt (prompt_open is still true):
                     // re-runs prepare_prefill (hitting seed_planned deduplication) and shrinks/regrows;
                     // savings check MUST preserve active_per_token and still reject unprofitable 126.
-                    if (provider->api->begin(rtier, 5, 0, 0, err, sizeof(err)) ||
+                    if (provider->api->begin(rtier, 6, 0, 0, err, sizeof(err)) ||
                         provider->elastic->reserve_pass(rtier, 512, err, sizeof(err)) ||
                         provider->prefill->seed_routes(rtier, c_routes.data(), 256, err, sizeof(err)) ||
                         provider->prefill->prepare(rtier, reqs.data(), 256, prefill_slots.data(), err, sizeof(err))) {
@@ -1715,7 +1766,7 @@ int main() {
                             provider->api->destroy(rtier);
                             fail("second-chunk re-arm bypassed reuse savings check for unprofitable candidate");
                         }
-                        std::printf("  PASS decode_regrowth_ram_refill (11f1 hot=127 held=1 cold=128 held=0; 11f2 rearm rejected unprofitable 126, copy=%.1f ms)\n",
+                        std::printf("  PASS decode_regrowth_ram_refill (11f1 unpriced=0; 11f2 hot=127 held=1 cold=128 held=0; 11f3 rearm rejected unprofitable 126, copy=%.1f ms)\n",
                             est_copy_us / 1000.0);
                     }
                     provider->policy->set_ram_fetch(rtier, nullptr, nullptr);

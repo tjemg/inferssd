@@ -197,6 +197,7 @@ struct vk_tier {
     // Cost calibration & adaptive admission.
     rolling_samples resident_calls, pageable_copies;
     double resident_us_per_expert = 0, ram_us = 0, drive_us = 0, upload_us_per_expert = 0;
+    double demote_us_per_expert = 0, refill_copy_us_per_mb = 0;
     ssd::place::cost_filter ram_cost, drive_cost;
     bool   adaptive_admission = false;
     uint64_t admission_updates = 0;
@@ -1266,14 +1267,18 @@ struct vk_tier {
 
     // Requires lifecycle_mutex and quiescent table.
     // Selectively refills newly regrown empty VRAM slots after prefill directly from host RAM
-    // using measured transfer cost and expected reuse:
+    // once decode costs are measured, using measured transfer cost and expected reuse:
+    //   - Skips unpriced first-prompt transitions (when decode ram_us / resident_us are not yet
+    //     measured) so async deferred decode uploads fill regrown slots off the critical path
+    //     without speculative synchronous copies or first-token stalls (e.g. ReBAR BAR faults).
     //   - Bounds synchronous refill bytes by min(prefill_headroom_bytes(), shrunk_bytes, added_bytes)
     //     so refill recovers at most the headroom-induced displacement (enforced strictly from the
     //     first transfer with no fixed byte/time magic constants), keeping synchronous transition
     //     cost bounded even when long prompts shrink hundreds of slots.
-    //   - Filters out low-reuse candidates (requiring rel >= warm_seed_min_rel, and once decode
-    //     ram_us/resident_us are measured, requiring ram_saving > 0 and expected reuse savings over
-    //     the half_life horizon >= estimated copy cost using measured pageable_us_per_mb).
+    //   - Filters out low-reuse candidates (requiring rel >= warm_seed_min_rel, ram_saving > 0,
+    //     and expected reuse savings over the half_life horizon >= estimated copy cost using
+    //     max(pageable_us_per_mb, refill_copy_us_per_mb) so first-touch block-write cost is
+    //     priced accurately without polluting steady-state pageable_copies).
     //   - Upgrades refilled experts from un-seeded heat (0.5 * rel) to prompt-seed heat (0.5 + rel)
     //     so decode does not immediately evict and re-upload them.
     void refill_regrown_locked(size_t added, size_t shrunk, uint64_t added_bytes, uint64_t shrunk_bytes) {
@@ -1292,6 +1297,7 @@ struct vk_tier {
             double pmb = 0.0, pus = 0.0;
             for (const auto & x : pageable_copies.s) { pmb += x.first; pus += x.second; }
             if (pmb > 0.0 && pus > 0.0) { copy_us_per_mb = pus / pmb; }
+            if (refill_copy_us_per_mb > copy_us_per_mb) { copy_us_per_mb = refill_copy_us_per_mb; }
             r_us = ram_us;
             res_us = resident_us_per_expert;
         }
@@ -1300,7 +1306,7 @@ struct vk_tier {
         const double active_per_token = phase_prefill_tokens_sum > 0
             ? double(phase_prefill_routes_sum) / double(phase_prefill_tokens_sum)
             : 0.0;
-        if (have_decode_costs && (!(ram_save > 0.0) || !(active_per_token > 0.0))) {
+        if (!have_decode_costs || !(ram_save > 0.0) || !(active_per_token > 0.0)) {
             GGML_LOG_INFO("[ssd_vram_elastic] event=decode_refill generation=%llu shrunk=%zu added_slots=%zu "
                 "refilled=0 bytes=0 budget_bytes=%llu us=%.0f copy_us_per_mb=%.1f active_per_tok=%.2f\n",
                 (unsigned long long) phase_generation, shrunk, added,
@@ -1335,7 +1341,7 @@ struct vk_tier {
             for (int e = 0; e < n_experts && size_t(e) < l.counts.size(); ++e) {
                 const double h = l.counts[size_t(e)] * factor;
                 if (h < min_refill_heat) { continue; }
-                if (have_decode_costs && !ssd::gpu::vk_refill_expected_savings_cover_copy(
+                if (!ssd::gpu::vk_refill_expected_savings_cover_copy(
                         h, active_per_token, n_experts, table->half_life, ram_save, est_copy_us)) {
                     continue;
                 }
@@ -1373,7 +1379,7 @@ struct vk_tier {
                 const double est_copy_us = copy_us_per_mb > 0.0
                     ? (double(xfer) / 1e6) * copy_us_per_mb
                     : 0.0;
-                if (have_decode_costs && !ssd::gpu::vk_refill_expected_savings_cover_copy(
+                if (!ssd::gpu::vk_refill_expected_savings_cover_copy(
                         c.heat, active_per_token, n_experts, table->half_life, ram_save, est_copy_us)) {
                     continue;
                 }
@@ -1408,11 +1414,18 @@ struct vk_tier {
                     if (seeded_h > l.counts[size_t(c.expert)]) { l.counts[size_t(c.expert)] = seeded_h; }
                 }
                 {
+                    const double mb = double(xfer) / 1e6;
+                    const double sample_rate = mb > 0.0 ? copy_us / mb : 0.0;
                     std::lock_guard<std::mutex> lock(mutex);
-                    pageable_copies.add(double(xfer) / 1e6, copy_us);
+                    if (sample_rate > 0.0) {
+                        refill_copy_us_per_mb = refill_copy_us_per_mb > 0.0
+                            ? 0.8 * refill_copy_us_per_mb + 0.2 * sample_rate
+                            : sample_rate;
+                    }
                     double pmb = 0.0, pus = 0.0;
                     for (const auto & x : pageable_copies.s) { pmb += x.first; pus += x.second; }
-                    if (pmb > 0.0 && pus > 0.0) { copy_us_per_mb = pus / pmb; }
+                    copy_us_per_mb = (pmb > 0.0 && pus > 0.0) ? (pus / pmb) : 0.0;
+                    if (refill_copy_us_per_mb > copy_us_per_mb) { copy_us_per_mb = refill_copy_us_per_mb; }
                 }
                 for (int r = 0; r < 3; ++r) { seed_copies += fmt->payload[r] > 0 ? 1u : 0u; }
                 seed_bytes += xfer;
@@ -1854,6 +1867,9 @@ struct vk_tier {
         const double mb = double(moved_bytes(f)) / 1e6;
         std::lock_guard<std::mutex> lock(mutex);
         pageable_copies.add(mb, us);
+        if (mb > 0.0 && us > 0.0 && !(refill_copy_us_per_mb > 0.0)) {
+            refill_copy_us_per_mb = us / mb;
+        }
     }
 
     void place_threads() {
@@ -3530,10 +3546,11 @@ struct vk_tier {
 
     void update_admission() {
         if (!table || !adaptive_admission) { return; }
-        double r_us = 0, d_us = 0, res_us = 0;
+        double r_us = 0, d_us = 0, res_us = 0, dem_us = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             r_us = ram_us; d_us = drive_us; res_us = resident_us_per_expert;
+            dem_us = demote_us_per_expert;
         }
         if (!(res_us > 0.0) || (!(r_us > 0.0) && !(d_us > 0.0))) { return; }
         if (r_us > 0.0 && d_us > 0.0 && r_us > d_us) { r_us = d_us; }
@@ -3542,6 +3559,7 @@ struct vk_tier {
         table->ram_saving = ram_save;
         table->drive_saving = drv_save;
         table->candidate_saving = r_us > 0.0 ? ram_save : drv_save;
+        table->demote_cost = (ram_demote && dem_us > 0.0) ? dem_us : 0.0;
         ++admission_updates;
     }
 
@@ -3576,8 +3594,17 @@ struct vk_tier {
                 return 1;
             } catch (...) { return 0; }
         };
+        const auto start = clock_type::now();
         ++demotions_attempted;
-        if (ram_demote(ram_demote_arg, &victim, promoted, copy_d2h, &ctx)) { ++demotions_saved; }
+        const int ok = ram_demote(ram_demote_arg, &victim, promoted, copy_d2h, &ctx);
+        const double sample_us = ok ? micros(start) : 0.0;
+        if (ok) { ++demotions_saved; }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            demote_us_per_expert = demotions_attempted == 1
+                ? sample_us
+                : (0.9 * demote_us_per_expert + 0.1 * sample_us);
+        }
     }
 
     void plan_sink_seeds(const ssd_vram_request * r, int count, const std::vector<int32_t> & routes) {

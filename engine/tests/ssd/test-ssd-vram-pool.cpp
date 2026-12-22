@@ -259,6 +259,40 @@ int main() { try {
         }
         vram_slot_table none(1,{1},true,0,true,16);price(none,0,0,1000);
         none.next_token();none.prepare(&a,1);require(none.admissions[0]<0,"a tier that saves nothing on a candidate admitted");publish(none);
+        // Synchronous decode-path demotion cost (e.g. Vulkan D2H readback when drive_us == 0 so drive_saving == ram_saving):
+        // prefers evicting a redundant RAM-backed entry over a unique VRAM-only entry, rejects moderate candidates whose
+        // savings do not cover the demotion penalty, and still admits sufficiently hot candidates.
+        {
+            const auto c=request(1,3);
+            vram_slot_table d(2,{1},true,2.5,true,16);
+            price(d,100,100,100);
+            d.demote_cost=1500;
+            d.ram_holds=[](void *,int32_t layer,int32_t expert){return int(layer==1 && expert==2);};
+            d.next_token();
+            const ssd_vram_request init[]={a,b}; // a: unique VRAM-only, b: redundant RAM-backed
+            d.prepare(init,2);publish(d);
+            d.layers[1].counts[1]=0.6; // unique VRAM-only, colder raw score
+            d.layers[1].counts[2]=1.5; // RAM-backed, warmer raw score
+            d.layers[1].counts[3]=2.5; // candidate: 2.5*100=250 > 1.5*100*1.1=165, but < (0.6*100+1500)*1.1=1716
+            d.next_token();d.prepare(&c,1);
+            require(d.admissions[0]>=0 && d.has_evicted[0] && d.evicted[0].expert==2,
+                    "demote_cost did not prefer evicting a redundant RAM-backed victim over a unique VRAM-only entry");
+            publish(d);
+            // Single unique VRAM-only slot: moderate candidate must be rejected, very hot candidate must be admitted.
+            vram_slot_table u(1,{1},true,2.5,true,16);
+            price(u,100,100,100);
+            u.demote_cost=1500;
+            u.next_token();u.prepare(&a,1);publish(u);
+            u.layers[1].counts[1]=0.6;
+            u.layers[1].counts[2]=2.5;
+            u.next_token();u.prepare(&b,1);
+            require(u.admissions[0]<0,"demote_cost failed to reject an unprofitable eviction of a unique VRAM-only entry");
+            publish(u);
+            u.layers[1].counts[2]=20.0; // 20*100=2000 > (0.6*100+1500)*1.1=1716
+            u.next_token();u.prepare(&b,1);
+            require(u.admissions[0]>=0 && u.evictions==1,"demote_cost blocked a sufficiently hot candidate");
+            publish(u);
+        }
     }
     // A shrink gives up the least valuable entries (compaction): the most valuable of the leaving slots' entries move
     // into empty slots below the boundary first, then onto entries worth less; live slots neither move nor take a move.

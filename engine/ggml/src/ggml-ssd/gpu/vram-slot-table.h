@@ -64,6 +64,9 @@ public:
     // exceeds the victim's count x that saving. Both counts cover the same memory, so the rule needs no horizon. A
     // free slot takes any expert the tier saves time on: a deferred upload is off the decode's critical path.
     double candidate_saving = -1, ram_saving = -1, drive_saving = -1;
+    // Measured synchronous D2H demotion penalty in microseconds paid on the decode critical path when evicting a
+    // unique VRAM-only entry (!ram_copy). Defaults to 0 for async-demote or non-demoting tiers.
+    double demote_cost = 0.0;
     static constexpr double admission_margin = 1.10;
     static constexpr double warm_seed_hysteresis = 1.5;
     static constexpr double warm_seed_min_rel = 1.25;
@@ -74,7 +77,14 @@ public:
     bool priced() const { return count_decay && candidate_saving >= 0; }
     double ram_saving_clamped() const { return ram_saving > 0.0 ? ram_saving : 0.0; }
     double drive_saving_clamped() const { return drive_saving > 0.0 ? drive_saving : 0.0; }
-    bool prefer_evict_ram_on_tie() const { return !priced() || ram_saving_clamped() <= drive_saving_clamped(); }
+    double demote_cost_clamped() const { return demote_cost > 0.0 ? demote_cost : 0.0; }
+    bool prefer_evict_ram_on_tie() const {
+        return !priced() || ram_saving_clamped() <= drive_saving_clamped() || demote_cost > 0.0;
+    }
+    static double eviction_cost(double s, bool has_ram, double ram_s, double drv_s, double demote_c) {
+        if (has_ram) { return s * ram_s; }
+        return std::max(s * drv_s, s * ram_s + demote_c);
+    }
     double effective_value(const entry & e, bool has_ram) const {
         const double s = score(e);
         return priced() ? s * (has_ram ? ram_saving_clamped() : drive_saving_clamped()) : s;
@@ -397,6 +407,7 @@ public:
         const bool is_priced=priced();
         const double ram_s=is_priced?ram_saving_clamped():1.0;
         const double drv_s=is_priced?drive_saving_clamped():1.0;
+        const double demote_c=is_priced?demote_cost_clamped():0.0;
         const double min_s=std::min(ram_s,drv_s);
         const bool evict_ram_tie=prefer_evict_ram_on_tie();
         std::vector<int8_t> ram_cache;
@@ -431,7 +442,7 @@ public:
                             s==0.0 && e.touched>=best_touched)continue;
                 }
                 const bool has_ram=is_priced?query_ram(i,e.key):false;
-                const double val=is_priced?s*(has_ram?ram_s:drv_s):s;
+                const double val=is_priced?eviction_cost(s,has_ram,ram_s,drv_s,demote_c):s;
                 bool better=occupied_victim<0;
                 if(!better){
                     if(val!=best_val)better=val<best_val;
