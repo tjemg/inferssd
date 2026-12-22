@@ -3435,29 +3435,6 @@ struct ssd_cpu_sink {
     // decode has seen a RAM hit, later miss layers keep refreshing `ram_us` from the latest compute cost so a single
     // cold-start RAM-hit spike cannot stay frozen across subsequent drive-only layers. A use is a route:
     // an expert a run of several rows reads once serves each row that routes to it.
-    void report_prefill_refill_cost() {
-        if (!vram.context || !vram.policy_api) { return; }
-        const bool have_cpu = learning.cpu_expert_us > 0.0 || !vram.learning.cpu.items.empty();
-        const bool have_gpu = !vram.learning.gpu.items.empty() || vram.learning.calibrations > 0;
-        const ssd_place_table t = place_table(1);
-        const double gpu_one_us = t.vector.device.expert_us > 0.0
-            ? t.vector.device.expert_us
-            : (have_gpu ? t.batched.device.expert(1.0) : 0.0);
-        const double ram_saving_us = (have_cpu && gpu_one_us > 0.0)
-            ? std::max(0.0, t.cpu_one_us - gpu_one_us)
-            : 0.0;
-        const bool have_drive = (vram.learning.reads.bytes > 0.0 && vram.learning.reads.us > 0.0) ||
-            !learning.reads.empty() || learning.read_bytes_per_us > 0.0;
-        const double drive_us_per_mb = have_drive && t.drive_us_per_mb > 0.0 ? t.drive_us_per_mb : 0.0;
-        const double drive_fixed_us  = have_drive && t.drive_us_per_mb > 0.0 ? t.drive_fixed_us  : 0.0;
-        const uint64_t pf_total = cache.stats.prefill_hits + cache.stats.prefill_misses;
-        const bool ram_pressured = cache.stats.evictions > 0 ||
-            (cache.stats.enabled_bytes > 0 && cache.stats.valid_bytes >= cache.stats.enabled_bytes);
-        const double ram_evict_prob = (ram_pressured && pf_total > 0)
-            ? double(cache.stats.prefill_misses) / double(pf_total)
-            : 0.0;
-        vram.set_prefill_refill_cost(ram_saving_us, drive_us_per_mb, drive_fixed_us, ram_evict_prob);
-    }
     void report_miss_cost() {
         size_t ram = 0, ssd = 0;
         for (size_t i = 0; i < requests.size(); ++i) {
@@ -6551,7 +6528,6 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
     try {
         if (decode) {
             sink->slot_import_release_all_regions();
-            sink->report_prefill_refill_cost();
         }
         sink->vram.phase_complete(decode);
         return true;

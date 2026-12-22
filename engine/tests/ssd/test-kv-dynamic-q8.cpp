@@ -4855,46 +4855,6 @@ bool test_vulkan_admission_and_vmm_rounding(
                      reclaim_ok == 0 && reclaim_ov == 432 * MiB &&
                      reclaim_sat == SIZE_MAX - 1024 * MiB,
                      "10k-reclaim: vk_heap_reclaim_deficit protects headroom without tightening strict deficit") && ok;
-
-        // 2c. Post-prefill refill byte budget & cost/reuse check (F2/F4/N3):
-        //     Budget is min(headroom, shrunk, added) and enforced from the very first transfer.
-        //     Savings check compares expected hits over half_life * ram_saving against copy_us.
-        const uint64_t b_headroom = ssd::gpu::vk_refill_bytes_budget(384 * MiB, 512 * MiB, 400 * MiB);
-        const uint64_t b_shrunk   = ssd::gpu::vk_refill_bytes_budget(384 * MiB, 64 * MiB, 200 * MiB);
-        const uint64_t b_first    = ssd::gpu::vk_refill_bytes_budget(16 * MiB, 256 * MiB, 256 * MiB);
-        ok = require(b_headroom == 384 * MiB && b_shrunk == 64 * MiB && b_first < 26 * MiB,
-                     "10k-reclaim: vk_refill_bytes_budget bounds refill to headroom and displacement") && ok;
-        // Arithmetic trace: heat 0.75 (rel 1.5), 8 active/tok, 256 experts, half_life 64 -> 3.0 hits.
-        // At 200 us/hit saving (600 us) < 1700 us copy -> rejected; at 600 us/hit (1800 us) -> admitted;
-        // missing active_per_token (0.0) or non-positive ram_saving -> rejected (never bypasses check).
-        const bool rej_cost = ssd::gpu::vk_refill_expected_savings_cover_copy(0.75, 8.0, 256, 64.0, 200.0, 1700.0);
-        const bool ok_cost  = ssd::gpu::vk_refill_expected_savings_cover_copy(0.75, 8.0, 256, 64.0, 600.0, 1700.0);
-        const bool rej_zero = ssd::gpu::vk_refill_expected_savings_cover_copy(0.75, 0.0, 256, 64.0, 600.0, 1700.0);
-        const bool rej_neg  = ssd::gpu::vk_refill_expected_savings_cover_copy(2.5,  8.0, 256, 64.0, -50.0, 1700.0);
-        ok = require(!rej_cost && ok_cost && !rej_zero && !rej_neg,
-                     "10k-reclaim: vk_refill_expected_savings_cover_copy enforces reuse savings vs copy cost") && ok;
-        // 2d. First-prompt prefill-calibrated vs decode-calibrated expected miss savings:
-        //   - Unpriced first prompt (no decode costs, no prefill costs) -> 0 (skips speculative refill).
-        //   - RAM-constrained first prompt (p_evict=0.63, pf_ram=490, pf_drive=2300) -> 1939 us/hit;
-        //     against warmed DMA copy 1620 us, rel=1.25 (heat=0.625, 1.25 hits) is profitable.
-        //   - RAM-rich ReBAR first prompt (p_evict=0.02, pf_ram=300, pf_drive=1800) -> 336 us/hit;
-        //     against first-touch ReBAR copy 5500 us, even capped rel=5.0 (heat=2.5) is rejected.
-        //   - Once decode costs exist, decode ram_save + p_evict * max(0, drv - ram) governs; with
-        //     p_evict=0, large decode_drive_us does not inflate RAM-retained refill savings.
-        const double unpriced_s = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        const double win_p1_s   = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 490.0, 2300.0, 0.63);
-        const double lin_p1_s   = ssd::gpu::vk_refill_expected_miss_saving_us(false, 0.0, 0.0, 0.0, 300.0, 1800.0, 0.02);
-        const double dec_zero_p = ssd::gpu::vk_refill_expected_miss_saving_us(true, 600.0, 3600.0, 150.0, 0.0, 0.0, 0.0);
-        const double dec_ev_p   = ssd::gpu::vk_refill_expected_miss_saving_us(true, 600.0, 3600.0, 150.0, 0.0, 0.0, 0.5);
-        const bool win_admit    = ssd::gpu::vk_refill_expected_savings_cover_copy(0.625, 6.0, 384, 64.0, win_p1_s, 1620.0);
-        const bool lin_reject   = ssd::gpu::vk_refill_expected_savings_cover_copy(2.5,   6.0, 384, 64.0, lin_p1_s, 5500.0);
-        ok = require(unpriced_s == 0.0 &&
-                     std::abs(win_p1_s - 1939.0) < 1e-6 &&
-                     std::abs(lin_p1_s - 336.0) < 1e-6 &&
-                     std::abs(dec_zero_p - 450.0) < 1e-6 &&
-                     std::abs(dec_ev_p - 1950.0) < 1e-6 &&
-                     win_admit && !lin_reject,
-                     "10k-reclaim: vk_refill_expected_miss_saving_us prices prefill/decode RAM+SSD exposure") && ok;
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):

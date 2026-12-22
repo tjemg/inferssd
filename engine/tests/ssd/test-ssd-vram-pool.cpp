@@ -601,5 +601,30 @@ int main() { try {
         require(!w.holds(0, 1) && w.holds(0, 2) && w.holds(0, 3) && w.holds(1, 10),
                 "warm topic-shift swap touched unique VRAM-only, hot backup, or active seed");
     }
+    // Regrown post-prefill empty slots require proven reuse under priced admission, while
+    // non-regrown empty slots still accept 1-hit misses immediately and invalidate() clears regrown.
+    {
+        vram_slot_table g(2, {1}, true, 2.5, true, 64, 0, 92, 32);
+        g.candidate_saving = 200.0; g.ram_saving = 200.0; g.drive_saving = 1000.0;
+        g.mark_regrown(0, 1); // slot 0 regrown, slot 1 ordinary empty
+        const auto r1 = request(1, 1), r2 = request(1, 2);
+        g.next_token(); g.prepare(&r1, 1);
+        require(g.admissions[0] == 1, "1-hit miss did not take ordinary empty slot ahead of regrown slot");
+        publish(g);
+        g.next_token(); g.prepare(&r2, 1); // only regrown slot 0 remains empty; count == 1.0 < 1.5
+        require(g.admissions[0] < 0 && g.slots[0].regrown, "1-hit miss consumed regrown empty slot under priced admission");
+        publish(g);
+        g.next_token(); g.prepare(&r2, 1); // 2nd hit: count ~= 1.99 >= 1.5
+        require(g.admissions[0] == 0 && !g.slots[0].regrown && !g.has_evicted[0],
+                "reused miss did not claim regrown empty slot without eviction");
+        publish(g);
+        g.mark_regrown(0, 2); // occupied valid slots stay unaffected
+        require(!g.slots[0].regrown && !g.slots[1].regrown, "mark_regrown flagged valid occupied slots");
+        g.resize_global(3);
+        g.mark_regrown(2, 1);
+        require(g.slots[2].regrown, "mark_regrown did not flag resized empty slot");
+        g.invalidate();
+        require(!g.slots[2].regrown, "invalidate() did not clear regrown flag");
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

@@ -4,7 +4,6 @@
 #include "../ggml-ssd/gpu/vram-tier-api.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -45,81 +44,6 @@ namespace ssd { namespace gpu {
         ? SIZE_MAX
         : need_bytes + headroom_bytes;
     return vk_heap_budget_deficit(heap_budget, heap_usage, target);
-}
-
-// Maximum byte budget for synchronous post-prefill RAM-to-VRAM refill of newly regrown
-// elastic slots: bounded strictly by the headroom margin preserved during prefill and the
-// actual bytes displaced and regrown in the phase (`min(headroom_bytes, shrunk_bytes, added_bytes)`),
-// with zero fixed byte or time magic constants. Enforced strictly on every transfer including
-// the first (transfers exceeding this budget are skipped).
-[[nodiscard]] inline uint64_t vk_refill_bytes_budget(
-        size_t   headroom_bytes,
-        uint64_t shrunk_bytes,
-        uint64_t added_bytes) noexcept {
-    return std::min<uint64_t>(uint64_t(headroom_bytes), std::min(shrunk_bytes, added_bytes));
-}
-
-// Expected per-decode-hit miss saving (microseconds) for an un-seeded expert currently
-// retained in host RAM when deciding whether synchronous post-prefill refill pays for
-// its measured fresh-block copy cost:
-//   - Once decode costs are measured (`have_decode_costs`), combine decode RAM compute saving
-//     `max(0, decode_ram_us - decode_resident_us)` with expected SSD-eviction exposure
-//     `ram_evict_prob * max(0, decode_drive_us - decode_ram_us)` (falling back to
-//     `prefill_drive_read_us` when decode has not yet seen a drive miss).
-//   - Before decode costs exist (first prompt), combine prefill-calibrated single-token
-//     compute saving `prefill_ram_saving_us` with `ram_evict_prob * prefill_drive_read_us`.
-// Returns 0 when neither path has positive observed savings so unpriced transitions skip refill.
-[[nodiscard]] inline double vk_refill_expected_miss_saving_us(
-        bool   have_decode_costs,
-        double decode_ram_us,
-        double decode_drive_us,
-        double decode_resident_us,
-        double prefill_ram_saving_us,
-        double prefill_drive_read_us,
-        double ram_evict_prob) noexcept {
-    const double p_evict = std::clamp(
-        std::isfinite(ram_evict_prob) ? ram_evict_prob : 0.0, 0.0, 1.0);
-    const double pf_drive = (std::isfinite(prefill_drive_read_us) && prefill_drive_read_us > 0.0)
-        ? prefill_drive_read_us
-        : 0.0;
-    if (have_decode_costs) {
-        const double ram_save = std::max(0.0, decode_ram_us - decode_resident_us);
-        const double drv_extra = (std::isfinite(decode_drive_us) && decode_drive_us > 0.0)
-            ? std::max(0.0, decode_drive_us - decode_ram_us)
-            : pf_drive;
-        return ram_save + p_evict * drv_extra;
-    }
-    const double pf_ram = (std::isfinite(prefill_ram_saving_us) && prefill_ram_saving_us > 0.0)
-        ? prefill_ram_saving_us
-        : 0.0;
-    const double ssd_term = p_evict * pf_drive;
-    if (!(pf_ram > 0.0) && !(ssd_term > 0.0)) {
-        return 0.0;
-    }
-    return pf_ram + ssd_term;
-}
-
-// Returns true iff an un-seeded RAM-cached expert's expected decode reuse savings over
-// one decay half-life horizon cover its measured synchronous H2D copy cost.
-// `unseeded_heat` is stored by finish_prefill_heat() as min(max_prefill_unseeded_heat, 0.5 * rel),
-// so relative routing rate is `rel = 2.0 * unseeded_heat`.
-[[nodiscard]] inline bool vk_refill_expected_savings_cover_copy(
-        double unseeded_heat,
-        double active_per_token,
-        int    n_experts,
-        double half_life,
-        double ram_saving_us,
-        double copy_us) noexcept {
-    if (!(unseeded_heat > 0.0) || !(active_per_token > 0.0) || n_experts <= 0 ||
-            !(half_life > 0.0) || !(ram_saving_us > 0.0)) {
-        return false;
-    }
-    if (!(copy_us > 0.0)) {
-        return true;
-    }
-    const double rel = 2.0 * unseeded_heat;
-    const double expected_hits = rel * (active_per_token / double(n_experts)) * half_life;
-    return expected_hits * ram_saving_us >= copy_us;
 }
 
 // Request size passed to the Vulkan OOM reclaimer callback.

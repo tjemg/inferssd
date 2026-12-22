@@ -444,15 +444,6 @@ struct ssd_vram_host_api {
 // opaque token (> 0); the tier copies the victim D2H on its deferred stream before overwriting the VRAM slot with
 // the promoted expert's H2D copy; end runs on the sink thread (from collect or release) to publish (ok != 0) or
 // roll back (ok == 0) the reserved RAM slot.
-// set_ram_fetch (version 10): optional callback invoked on a quiescent post-prefill decode
-// regrowth boundary to borrow host payload pointers for a valid, resident, idle RAM-cached
-// expert so newly regrown empty VRAM slots can be refilled directly from RAM as prompt seeds.
-// Returns nonzero and populates req_out and data_out[3] when the expert is resident in RAM.
-// set_prefill_refill_cost (version 10): optional prefill-calibrated single-token miss-saving
-// inputs (CPU-vs-GPU compute saving in us, drive read slope us/MB, drive fixed latency us,
-// and empirical RAM-cache eviction probability in [0, 1]) provided at prefill-to-decode
-// phase completion so first-prompt regrowth refill can price expected reuse against measured
-// fresh-block copy cost without polluting decode admission pricing.
 typedef int (*ssd_vram_copy_d2h_fn)(void * copy_arg, void * up, void * gate, void * down);
 typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request * victim,
                                       const struct ssd_vram_request * promoted,
@@ -460,11 +451,8 @@ typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request 
 typedef uint64_t (*ssd_vram_ram_demote_begin_fn)(void * arg, const struct ssd_vram_request * victim,
                                                  void * dst_out[3]);
 typedef void (*ssd_vram_ram_demote_end_fn)(void * arg, uint64_t token, int ok);
-typedef int (*ssd_vram_ram_fetch_fn)(void * arg, int32_t layer, int32_t expert,
-                                     struct ssd_vram_request * req_out,
-                                     const void * data_out[3]);
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 10
+    uint32_t version, size;   // 9
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -478,9 +466,6 @@ struct ssd_vram_policy_api {
     void (*set_ram_demote)(void * context, ssd_vram_ram_demote_fn demote, void * arg);
     void (*set_ram_demote_async)(void * context, ssd_vram_ram_demote_begin_fn begin,
                                  ssd_vram_ram_demote_end_fn end, void * arg);
-    void (*set_ram_fetch)(void * context, ssd_vram_ram_fetch_fn fetch, void * arg);
-    void (*set_prefill_refill_cost)(void * context, double ram_saving_us, double drive_us_per_mb,
-                                    double drive_fixed_us, double ram_evict_prob);
 };
 #ifdef __cplusplus
 extern "C" {

@@ -119,9 +119,8 @@ struct vk_tier {
 
     uint64_t budget = 0, epoch = 0, token = 0, capacity_bytes = 0, safety_bytes = 0;
     uint64_t gpu_hits = 0, cpu_requests = 0, uploads = 0, upload_bytes = 0, borrowed_uploads = 0;
-    uint64_t refill_uploads = 0, refill_bytes = 0;
     uint64_t decode_empty_fills = 0, decode_regrown_fills = 0, decode_replacement_uploads = 0, decode_repeat_uploads = 0;
-    double   upload_us = 0, refill_us = 0, compute_us = 0;
+    double   upload_us = 0, compute_us = 0;
     bool     active = false, have_token = false, async_upload = false;
     bool     keep_across_requests = false, timing = false;
     uint64_t arena_epoch = 0;
@@ -192,8 +191,6 @@ struct vk_tier {
     uint64_t base_blocks_reclaimed = 0, compaction_moves = 0;
     uint64_t phase_reactive_start = 0, phase_base_reclaimed_start = 0, phase_reclaim_requests = 0;
     size_t   phase_slots_before = 0, phase_free_before = 0;
-    uint64_t phase_bytes_before = 0, phase_prompt_id = UINT64_MAX;
-    uint64_t phase_prefill_routes_sum = 0, phase_prefill_tokens_sum = 0;
 
     bool   watermark = true;
     size_t watermark_low_mib = 64, watermark_high_mib = 192;
@@ -205,10 +202,9 @@ struct vk_tier {
     bool backend_ready = false;
 
     // Cost calibration & adaptive admission.
-    rolling_samples resident_calls, pageable_copies, refill_copies;
+    rolling_samples resident_calls, pageable_copies, demote_copies;
     double resident_us_per_expert = 0, ram_us = 0, drive_us = 0, upload_us_per_expert = 0;
     double demote_us_per_expert = 0;
-    double prefill_ram_saving_us = 0, prefill_drive_us_per_mb = 0, prefill_drive_fixed_us = 0, prefill_ram_evict_prob = 0;
     ssd::place::cost_filter ram_cost, drive_cost;
     bool   adaptive_admission = false;
     uint64_t admission_updates = 0;
@@ -216,8 +212,6 @@ struct vk_tier {
     void * ram_holds_arg = nullptr;
     ssd_vram_ram_demote_fn ram_demote = nullptr;
     void * ram_demote_arg = nullptr;
-    ssd_vram_ram_fetch_fn ram_fetch = nullptr;
-    void * ram_fetch_arg = nullptr;
     uint64_t demotions_attempted = 0, demotions_saved = 0;
 
     // Decode workspace & async worker state.
@@ -668,8 +662,7 @@ struct vk_tier {
             "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f "
             "prefill_layers=%llu prefill_batches=%llu prefill_x_up_ms=%.1f prefill_fill_ms=%.1f "
             "prefill_comp_ms=%.1f prefill_d2h_ms=%.1f prefill_cpu_add_ms=%.1f prefill_out_add_ms=%.1f "
-            "refill_uploads=%llu refill_bytes=%llu refill_us=%.0f empty_fills=%llu regrown_fills=%llu "
-            "replacement_uploads=%llu repeat_uploads=%llu\n",
+            "empty_fills=%llu regrown_fills=%llu replacement_uploads=%llu repeat_uploads=%llu demote_us=%.0f\n",
             reason, device, int(is_rebar), slot_locations.size(), blocks.size(),
             (unsigned long long) capacity_bytes, (unsigned long long) gpu_hits,
             (unsigned long long) cpu_requests, (unsigned long long) uploads,
@@ -681,9 +674,9 @@ struct vk_tier {
             (unsigned long long) prefill_layers_total, (unsigned long long) prefill_batches_total,
             prefill_x_up_us_total / 1e3, prefill_fill_us_total / 1e3, prefill_comp_us_total / 1e3,
             prefill_d2h_us_total / 1e3, prefill_cpu_add_us_total / 1e3, prefill_out_add_us_total / 1e3,
-            (unsigned long long) refill_uploads, (unsigned long long) refill_bytes, refill_us,
             (unsigned long long) decode_empty_fills, (unsigned long long) decode_regrown_fills,
-            (unsigned long long) decode_replacement_uploads, (unsigned long long) decode_repeat_uploads);
+            (unsigned long long) decode_replacement_uploads, (unsigned long long) decode_repeat_uploads,
+            demote_us_per_expert);
     }
 
     // ---- Layout declaration & op support check ----
@@ -849,10 +842,9 @@ struct vk_tier {
     }
 
     // Headroom kept free on the primary discrete Vulkan DEVICE_LOCAL heap across prefill
-    // reservations and layer boundaries (matching CUDA's phase_complete headroom policy):
-    // preserves at least max(watermark_low_mib, elastic_safety_mib) = vram.reserve_mib +
-    // driver_margin_mib (384 MiB) so WDDM and RADV/TTM do not page compute or driver scratch
-    // buffers into shared host memory.
+    // reservations and layer boundaries: matches max(watermark_low_mib, elastic_safety_mib)
+    // (vram.reserve_mib + driver_margin_mib = 384 MiB in production) so WDDM and RADV/TTM
+    // never page compute or resident decode buffers into host memory during long prefills.
     size_t prefill_headroom_bytes() const {
         if (!watermark) { return 0; }
         return std::max(watermark_low_mib, elastic_safety_mib) << 20;
@@ -1245,7 +1237,7 @@ struct vk_tier {
         return true;
     }
 
-    void prepare_prefill_reclaim(bool new_prompt = true) {
+    void prepare_prefill_reclaim() {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if (!elastic_active) { return; }
         if (poisoned) { throw std::runtime_error("elastic Vulkan VRAM tier is poisoned"); }
@@ -1254,20 +1246,7 @@ struct vk_tier {
         reclaimer_armed = false;
         size_t total = 0;
         mem_info(&phase_free_before, &total);
-        // Preserve per-prompt displacement baselines and routing statistics when re-arming
-        // across chunks of the same prompt (e.g. multi-chunk prefill) so the savings check
-        // and shrunk-bytes bound stay accurate through decode regrowth.
-        const bool same_prompt = !new_prompt && phase_prompt_id == prompt_count;
-        if (same_prompt) {
-            phase_slots_before = std::max(phase_slots_before, slot_locations.size());
-            phase_bytes_before = std::max(phase_bytes_before, capacity_bytes);
-        } else {
-            phase_prompt_id = prompt_count;
-            phase_slots_before = slot_locations.size();
-            phase_bytes_before = capacity_bytes;
-            phase_prefill_routes_sum = 0;
-            phase_prefill_tokens_sum = 0;
-        }
+        phase_slots_before = slot_locations.size();
         phase_reactive_start = reactive_blocks;
         phase_base_reclaimed_start = base_blocks_reclaimed;
         phase_reclaim_requests = 0;
@@ -1290,197 +1269,6 @@ struct vk_tier {
             slot_locations.size(), blocks.size(), base_slots);
     }
 
-    // Requires lifecycle_mutex and quiescent table.
-    // Selectively refills newly regrown empty VRAM slots after prefill directly from host RAM
-    // using measured fresh-block transfer cost (`refill_copies`) and expected decode reuse savings:
-    //   - Prices expected per-hit savings via `vk_refill_expected_miss_saving_us` (measured decode
-    //     ram/drive savings once available, or prefill-calibrated compute saving plus RAM-eviction
-    //     SSD exposure on the first prompt; returns 0 when neither path is priced so unpriced
-    //     transitions skip speculative copies).
-    //   - Bounds synchronous refill bytes by min(prefill_headroom_bytes(), shrunk_bytes, added_bytes)
-    //     so refill recovers at most the headroom-induced displacement (enforced strictly from the
-    //     first transfer with no fixed byte/time magic constants), keeping synchronous transition
-    //     cost bounded even when long prompts shrink hundreds of slots.
-    //   - Filters out low-reuse candidates (requiring rel >= warm_seed_min_rel, positive expected
-    //     saving, and expected reuse savings over the half_life horizon >= estimated copy cost using
-    //     max(pageable_copies.rate(), refill_copies.rate()) so first-touch block-write cost is
-    //     priced accurately with the tier's established rolling estimator without polluting
-    //     steady-state pageable_copies).
-    //   - Upgrades refilled experts from un-seeded heat (0.5 * rel) to prompt-seed heat (0.5 + rel)
-    //     so decode does not immediately evict and re-upload them.
-    void refill_regrown_locked(size_t added, size_t shrunk, uint64_t added_bytes, uint64_t shrunk_bytes) {
-        const size_t max_refill = std::min(added, shrunk);
-        const uint64_t bytes_budget = ssd::gpu::vk_refill_bytes_budget(
-            prefill_headroom_bytes(), shrunk_bytes, added_bytes);
-        if (!max_refill || !bytes_budget || !table || !ram_fetch || !table->count_decay || table->native_pinned()) {
-            return;
-        }
-        const auto start = clock_type::now();
-
-        double copy_us_per_mb = 0.0;
-        double r_us = 0.0, d_us = 0.0, res_us = 0.0;
-        double pf_ram_save = 0.0, pf_drv_us_per_mb = 0.0, pf_drv_fixed_us = 0.0, pf_evict_prob = 0.0;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            copy_us_per_mb = std::max(pageable_copies.rate(), refill_copies.rate());
-            r_us = ram_us;
-            d_us = drive_us;
-            res_us = resident_us_per_expert;
-            pf_ram_save = prefill_ram_saving_us;
-            pf_drv_us_per_mb = prefill_drive_us_per_mb;
-            pf_drv_fixed_us = prefill_drive_fixed_us;
-            pf_evict_prob = prefill_ram_evict_prob;
-        }
-        const bool have_decode_costs = (r_us > 0.0 && res_us > 0.0);
-        const auto expected_saving_for_bytes = [&](uint64_t xfer_bytes) -> double {
-            const double mb = double(xfer_bytes) / 1e6;
-            const double pf_drive_read_us = (pf_drv_us_per_mb > 0.0 && mb > 0.0)
-                ? (pf_drv_fixed_us + pf_drv_us_per_mb * mb)
-                : 0.0;
-            return ssd::gpu::vk_refill_expected_miss_saving_us(
-                have_decode_costs, r_us, d_us, res_us, pf_ram_save, pf_drive_read_us, pf_evict_prob);
-        };
-        const double active_per_token = phase_prefill_tokens_sum > 0
-            ? double(phase_prefill_routes_sum) / double(phase_prefill_tokens_sum)
-            : 0.0;
-        const double sample_saving_us = expected_saving_for_bytes(stride);
-        if (!(sample_saving_us > 0.0) || !(active_per_token > 0.0)) {
-            GGML_LOG_INFO("[ssd_vram_elastic] event=decode_refill generation=%llu shrunk=%zu added_slots=%zu "
-                "refilled=0 bytes=0 budget_bytes=%llu us=%.0f copy_us_per_mb=%.1f active_per_tok=%.2f "
-                "eff_save_us=%.1f ram_evict_prob=%.3f\n",
-                (unsigned long long) phase_generation, shrunk, added,
-                (unsigned long long) bytes_budget, micros(start), copy_us_per_mb, active_per_token,
-                sample_saving_us, pf_evict_prob);
-            return;
-        }
-
-        // Minimum un-seeded prompt heat matching vram_slot_table::warm_seed_min_rel (0.5 * rel).
-        constexpr double min_refill_heat = 0.5 * vram_slot_table::warm_seed_min_rel;
-
-        struct refill_cand {
-            double heat = 0.0;
-            size_t layer_rank = 0;
-            int    layer = -1;
-            int    expert = -1;
-        };
-        std::vector<refill_cand> cands;
-        for (int id : table->pool_layers) {
-            if (is_homed(id) || id < 0 || size_t(id) >= table->layers.size()) { continue; }
-            const expert_format * fmt = format_of(id);
-            if (!fmt || !fmt->usable) { continue; }
-            const uint64_t xfer = uint64_t(moved_bytes(*fmt));
-            if (xfer == 0 || xfer > bytes_budget) { continue; }
-            const double eff_save = expected_saving_for_bytes(xfer);
-            if (!(eff_save > 0.0)) { continue; }
-            const double est_copy_us = copy_us_per_mb > 0.0
-                ? (double(xfer) / 1e6) * copy_us_per_mb
-                : 0.0;
-            const auto & l = table->layers[size_t(id)];
-            const uint64_t lag = table->step > l.observed ? table->step - l.observed : 0;
-            const uint64_t age = lag > 1 ? lag - 1 : 0;
-            const double factor = age ? std::exp2(-double(age) / table->half_life) : 1.0;
-            std::vector<std::pair<double, int>> layer_cands;
-            for (int e = 0; e < n_experts && size_t(e) < l.counts.size(); ++e) {
-                const double h = l.counts[size_t(e)] * factor;
-                if (h < min_refill_heat) { continue; }
-                if (!ssd::gpu::vk_refill_expected_savings_cover_copy(
-                        h, active_per_token, n_experts, table->half_life, eff_save, est_copy_us)) {
-                    continue;
-                }
-                if (table->holds(id, e)) { continue; }
-                if (ram_holds && !ram_holds(ram_holds_arg, id, e)) { continue; }
-                layer_cands.emplace_back(h, e);
-            }
-            if (layer_cands.empty()) { continue; }
-            std::sort(layer_cands.begin(), layer_cands.end(), [](const auto & a, const auto & b) {
-                return a.first != b.first ? a.first > b.first : a.second < b.second;
-            });
-            const size_t keep = std::min(layer_cands.size(), max_refill);
-            for (size_t r = 0; r < keep; ++r) {
-                cands.push_back({ layer_cands[r].first, r, id, layer_cands[r].second });
-            }
-        }
-        size_t refilled = 0;
-        uint64_t bytes_filled = 0;
-        if (!cands.empty()) {
-            // Rank globally hottest un-seeded RAM experts first, breaking ties across layers via layer_rank
-            // so saturated prefill scores spread across layers instead of concentrating on early layers.
-            std::sort(cands.begin(), cands.end(), [](const refill_cand & a, const refill_cand & b) {
-                if (a.heat != b.heat) { return a.heat > b.heat; }
-                if (a.layer_rank != b.layer_rank) { return a.layer_rank < b.layer_rank; }
-                if (a.layer != b.layer) { return a.layer < b.layer; }
-                return a.expert < b.expert;
-            });
-            for (const auto & c : cands) {
-                if (refilled >= max_refill || bytes_filled >= bytes_budget) { break; }
-                const expert_format * fmt = format_of(c.layer);
-                if (!fmt || !fmt->usable) { continue; }
-                const uint64_t xfer = uint64_t(moved_bytes(*fmt));
-                // Strictly enforce the headroom-derived byte budget on every transfer, including the first.
-                if (xfer == 0 || bytes_filled + xfer > bytes_budget) { continue; }
-                const double eff_save = expected_saving_for_bytes(xfer);
-                const double est_copy_us = copy_us_per_mb > 0.0
-                    ? (double(xfer) / 1e6) * copy_us_per_mb
-                    : 0.0;
-                if (!ssd::gpu::vk_refill_expected_savings_cover_copy(
-                        c.heat, active_per_token, n_experts, table->half_life, eff_save, est_copy_us)) {
-                    continue;
-                }
-                ssd_vram_request req = {};
-                const void * data[3] = { nullptr, nullptr, nullptr };
-                if (!ram_fetch(ram_fetch_arg, c.layer, c.expert, &req, data)) { continue; }
-                if (req.layer != c.layer || req.expert != c.expert) { continue; }
-                bool roles_ok = true;
-                for (int r = 0; r < 3; ++r) {
-                    if (req.role[r].bytes != fmt->payload[r] || ((fmt->payload[r] > 0) != (data[r] != nullptr))) {
-                        roles_ok = false;
-                        break;
-                    }
-                }
-                if (!roles_ok) { continue; }
-                const int slot = table->reserve_unrequested(req, table->first_layer - 1, true);
-                if (slot < 0) { continue; }
-                const auto copy_start = clock_type::now();
-                try {
-                    upload_roles(slot_locations.at(size_t(slot)), *fmt, data);
-                } catch (...) {
-                    table->cancel_cold_prefill(size_t(slot), req);
-                    throw;
-                }
-                const double copy_us = micros(copy_start);
-                table->publish_cold_prefill(size_t(slot), req);
-                if (size_t(slot) < slot_is_regrown.size()) { slot_is_regrown[size_t(slot)] = 0; }
-                decode_uploaded_keys.emplace(req.layer, req.expert);
-                // Promote un-seeded prompt heat (0.5 * rel) to prompt-seed heat (0.5 + rel) so
-                // refilled seeds match prefill-seeded protection against early decode churn.
-                auto & l = table->layers[size_t(c.layer)];
-                if (l.observed == table->step && size_t(c.expert) < l.counts.size()) {
-                    const double seeded_h = std::min(vram_slot_table::max_prefill_seed_heat, 0.5 + 2.0 * c.heat);
-                    if (seeded_h > l.counts[size_t(c.expert)]) { l.counts[size_t(c.expert)] = seeded_h; }
-                }
-                {
-                    const double mb = double(xfer) / 1e6;
-                    std::lock_guard<std::mutex> lock(mutex);
-                    refill_copies.add(mb, copy_us);
-                    ++refill_uploads;
-                    refill_bytes += xfer;
-                    refill_us += copy_us;
-                    copy_us_per_mb = std::max(pageable_copies.rate(), refill_copies.rate());
-                }
-                for (int r = 0; r < 3; ++r) { seed_copies += fmt->payload[r] > 0 ? 1u : 0u; }
-                seed_bytes += xfer;
-                bytes_filled += xfer;
-                ++refilled;
-            }
-        }
-        GGML_LOG_INFO("[ssd_vram_elastic] event=decode_refill generation=%llu shrunk=%zu added_slots=%zu "
-            "refilled=%zu bytes=%llu budget_bytes=%llu us=%.0f copy_us_per_mb=%.1f active_per_tok=%.2f "
-            "eff_save_us=%.1f ram_evict_prob=%.3f\n",
-            (unsigned long long) phase_generation, shrunk, added, refilled,
-            (unsigned long long) bytes_filled, (unsigned long long) bytes_budget,
-            micros(start), copy_us_per_mb, active_per_token, sample_saving_us, pf_evict_prob);
-    }
-
     // Requires lifecycle_mutex.
     void grow_decode_locked(clock_type::time_point start = clock_type::now()) {
         if (!elastic_active || poisoned || !table) { return; }
@@ -1493,7 +1281,6 @@ struct vk_tier {
         const uint64_t safety = uint64_t(elastic_safety_blocks) * uint64_t(block_slots) * uint64_t(stride) +
                                 (uint64_t(elastic_safety_mib) << 20);
         const size_t before = slot_locations.size();
-        const uint64_t bytes_before = capacity_bytes;
         // Respect explicit byte budget if non-automatic.
         uint64_t budget_left = UINT64_MAX;
         if (budget != automatic_budget) {
@@ -1515,7 +1302,6 @@ struct vk_tier {
         ++grow_events;
         decode_growth_done = true;
         const size_t added = slot_locations.size() - before;
-        const uint64_t added_bytes = capacity_bytes > bytes_before ? capacity_bytes - bytes_before : 0;
         GGML_LOG_INFO("[ssd_vram_elastic] event=decode_grow generation=%llu status=pass epoch=%llu token=%llu "
             "us=%.0f before_slots=%zu target_slots=%zu after_slots=%zu added_slots=%lld blocks=%zu "
             "free_before=%zu safety_mib=%zu\n",
@@ -1525,12 +1311,8 @@ struct vk_tier {
             blocks.size(), free_bytes, elastic_safety_mib);
         if (added > 0 && phase_generation > 0 && !prefill_transient_phase) {
             for (size_t s = before; s < slot_is_regrown.size(); ++s) { slot_is_regrown[s] = 1; }
-            if (ram_fetch) {
-                const size_t shrunk = phase_slots_before > before ? phase_slots_before - before : 0;
-                const uint64_t shrunk_bytes = phase_bytes_before > bytes_before ? phase_bytes_before - bytes_before : 0;
-                if (shrunk > 0 && shrunk_bytes > 0) {
-                    refill_regrown_locked(added, shrunk, added_bytes, shrunk_bytes);
-                }
+            if (phase_slots_before > before) {
+                table->mark_regrown(before, added);
             }
         }
     }
@@ -1905,43 +1687,12 @@ struct vk_tier {
         const expert_format & f = it != formats.end() ? *it : formats.front();
         std::vector<uint8_t> zeros(std::max({ f.payload[0], f.payload[1], f.payload[2] }), 0);
         const void * ptrs[3] = { zeros.data(), zeros.data(), zeros.data() };
+        const auto start = clock_type::now();
+        upload_roles(slot_locations[0], f, ptrs);
+        const double us = micros(start);
         const double mb = double(moved_bytes(f)) / 1e6;
-
-        // Pick a fresh untouched slot — preferably in a separate vkDeviceMemory block (blocks[1])
-        // so first-touch writes match newly regrown elastic blocks (e.g. ReBAR BAR page faults),
-        // while slot 0 warms up Vulkan staging/command pools and measures steady-state overwrites.
-        size_t fresh_slot = 0;
-        if (blocks.size() > 1 && blocks[1].first_slot < slot_locations.size() &&
-                slot_bytes(blocks[1].first_slot) == first_bytes) {
-            fresh_slot = blocks[1].first_slot;
-        } else if (blocks[0].slot_count > 1) {
-            const size_t cand = blocks[0].first_slot + blocks[0].slot_count - 1;
-            if (cand > 0 && cand < slot_locations.size() && slot_bytes(cand) == first_bytes) {
-                fresh_slot = cand;
-            }
-        }
-
-        double fresh_us = 0.0, warm_us = 0.0;
-        if (fresh_slot > 0) {
-            upload_roles(slot_locations[0], f, ptrs); // untimed warmup of Vulkan staging/queues
-            const auto t_fresh = clock_type::now();
-            upload_roles(slot_locations[fresh_slot], f, ptrs);
-            fresh_us = micros(t_fresh);
-            const auto t_warm = clock_type::now();
-            upload_roles(slot_locations[0], f, ptrs);
-            warm_us = micros(t_warm);
-        } else {
-            const auto t_fresh = clock_type::now();
-            upload_roles(slot_locations[0], f, ptrs);
-            fresh_us = micros(t_fresh);
-            const auto t_warm = clock_type::now();
-            upload_roles(slot_locations[0], f, ptrs);
-            warm_us = micros(t_warm);
-        }
-
         std::lock_guard<std::mutex> lock(mutex);
-        refill_copies.add(mb, fresh_us);
-        pageable_copies.add(mb, warm_us);
+        pageable_copies.add(mb, us);
     }
 
     void place_threads() {
@@ -3648,14 +3399,14 @@ struct vk_tier {
 
     // ---- Prefill Seeding ----
 
-    void demote_victim(int slot, const ssd_vram_request & victim, const ssd_vram_request * promoted) {
-        if (!ram_demote || poisoned || slot < 0 || !table) { return; }
-        if (size_t(slot) >= slot_locations.size() || size_t(slot) >= table->slots.size()) { return; }
-        if (ram_holds && ram_holds(ram_holds_arg, victim.layer, victim.expert)) { return; }
+    bool demote_victim(int slot, const ssd_vram_request & victim, const ssd_vram_request * promoted) {
+        if (!ram_demote || poisoned || slot < 0 || !table) { return false; }
+        if (size_t(slot) >= slot_locations.size() || size_t(slot) >= table->slots.size()) { return false; }
+        if (ram_holds && ram_holds(ram_holds_arg, victim.layer, victim.expert)) { return false; }
         const expert_format * vf = format_of(victim.layer);
-        if (!vf) { return; }
+        if (!vf) { return false; }
         for (int role = 0; role < 3; ++role) {
-            if (victim.role[role].bytes != vf->payload[role]) { return; }
+            if (victim.role[role].bytes != vf->payload[role]) { return false; }
         }
         struct copy_ctx {
             vk_tier * self;
@@ -3680,14 +3431,14 @@ struct vk_tier {
         const auto start = clock_type::now();
         ++demotions_attempted;
         const int ok = ram_demote(ram_demote_arg, &victim, promoted, copy_d2h, &ctx);
-        const double sample_us = ok ? micros(start) : 0.0;
-        if (ok) { ++demotions_saved; }
-        {
+        if (ok) {
+            const double sample_us = micros(start);
+            ++demotions_saved;
             std::lock_guard<std::mutex> lock(mutex);
-            demote_us_per_expert = demotions_attempted == 1
-                ? sample_us
-                : (0.9 * demote_us_per_expert + 0.1 * sample_us);
+            demote_copies.add(1.0, sample_us);
+            demote_us_per_expert = demote_copies.rate();
         }
+        return ok != 0;
     }
 
     void plan_sink_seeds(const ssd_vram_request * r, int count, const std::vector<int32_t> & routes) {
@@ -3707,14 +3458,6 @@ struct vk_tier {
                 seed_plan_generation = prompt_count;
                 seed_planned.clear();
                 seed_swap_bytes_used = 0;
-            }
-            // Record routing activity independently of seed_planned deduplication so multi-chunk
-            // prefill passes still maintain valid active_per_token statistics across re-arms.
-            uint64_t layer_routes = 0;
-            for (int32_t rc : routes) { if (rc > 0) { layer_routes += uint64_t(rc); } }
-            if (layer_routes > 0 && prefill_wanted_rows > 0) {
-                phase_prefill_routes_sum += layer_routes;
-                phase_prefill_tokens_sum += uint64_t(prefill_wanted_rows);
             }
             if (!seed_planned.insert(layer).second) { return; }
             size_t left = 0, total_class = 0;
@@ -3985,7 +3728,7 @@ struct vk_tier {
                     grow_decode_locked();
                 }
                 settle_free = SIZE_MAX;
-                if (elastic_active) { prepare_prefill_reclaim(new_prompt); }
+                if (elastic_active) { prepare_prefill_reclaim(); }
                 return;
             }
             report("phase_release");
@@ -4054,10 +3797,17 @@ struct vk_tier {
             }
         }
         if (ram_demote) {
+            bool demoted = false;
             for (size_t j = 0; j < table->admissions.size(); ++j) {
                 if (table->admissions[j] >= 0 && j < table->has_evicted.size() && table->has_evicted[j]) {
-                    demote_victim(table->admissions[j], table->evicted[j], &r[j]);
+                    if (demote_victim(table->admissions[j], table->evicted[j], &r[j])) {
+                        demoted = true;
+                    }
                 }
+            }
+            if (demoted && adaptive_admission) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (demote_us_per_expert > 0.0) { table->demote_cost = demote_us_per_expert; }
             }
         }
         for (int slot : table->hits) {
@@ -4996,22 +4746,6 @@ void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) 
     t->ram_demote_arg = arg;
 }
 void policy_set_ram_demote_async(void *, ssd_vram_ram_demote_begin_fn, ssd_vram_ram_demote_end_fn, void *) {}
-void policy_set_ram_fetch(void * p, ssd_vram_ram_fetch_fn fetch, void * arg) {
-    auto * t = static_cast<vk_tier *>(p);
-    if (!t) { return; }
-    t->ram_fetch = fetch;
-    t->ram_fetch_arg = arg;
-}
-void policy_set_prefill_refill_cost(void * p, double ram_saving_us, double drive_us_per_mb,
-                                    double drive_fixed_us, double ram_evict_prob) {
-    auto * t = static_cast<vk_tier *>(p);
-    if (!t) { return; }
-    std::lock_guard<std::mutex> lock(t->mutex);
-    t->prefill_ram_saving_us   = (std::isfinite(ram_saving_us) && ram_saving_us > 0.0) ? ram_saving_us : 0.0;
-    t->prefill_drive_us_per_mb = (std::isfinite(drive_us_per_mb) && drive_us_per_mb > 0.0) ? drive_us_per_mb : 0.0;
-    t->prefill_drive_fixed_us  = (std::isfinite(drive_fixed_us) && drive_fixed_us > 0.0) ? drive_fixed_us : 0.0;
-    t->prefill_ram_evict_prob  = std::clamp(std::isfinite(ram_evict_prob) ? ram_evict_prob : 0.0, 0.0, 1.0);
-}
 void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
@@ -5137,11 +4871,11 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    10, sizeof(ssd_vram_policy_api),
+    9, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
     policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,
-    policy_set_ram_demote_async, policy_set_ram_fetch, policy_set_prefill_refill_cost,
+    policy_set_ram_demote_async,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,
