@@ -1,0 +1,81 @@
+name: FreeBSD smoke
+
+# FreeBSD is not a GitHub-hosted runner: vmactions/freebsd-vm boots a QEMU image on Ubuntu and
+# runs the smoke build and platform/budget tests inside it.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "engine/**"
+      - CMakeLists.txt
+      - CMakePresets.json
+      - .github/workflows/freebsd.yml
+  push:
+    branches: [main, freebsd_cicd]
+    paths:
+      - "engine/**"
+      - CMakeLists.txt
+      - CMakePresets.json
+      - .github/workflows/freebsd.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test on FreeBSD
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: "15.2"
+          mem: 6144
+          cpu: 4
+          copyback: false
+          prepare: |
+            set -eu
+            out=/tmp/freebsd-prepare.log
+            if ! pkg install -y cmake ninja git vulkan-headers vulkan-loader glslang shaderc spirv-headers > "$out" 2>&1; then
+              cat "$out"
+              msg=$(tail -n 30 "$out" | tr '\n' ' ' | tail -c 8000)
+              echo "::error title=FreeBSD prepare failed::$msg"
+              exit 1
+            fi
+            cat "$out"
+          run: |
+            set -eu
+            out=/tmp/freebsd-run.log
+            set +e
+            (
+              set -ex
+              freebsd-version
+              uname -a
+              cmake --version
+              cmake --preset linux-vulkan
+              cmake --build build-linux-vulkan --parallel "$(sysctl -n hw.ncpu)" --target \
+                inferssd-server \
+                test-ssd-platform-threads test-ssd-platform-memory test-ssd-platform-file \
+                test-ssd-host-budget test-ssd-read-ring
+              ctest --test-dir build-linux-vulkan --output-on-failure \
+                -R "^(ssd_platform_threads|ssd_platform_memory|ssd_platform_file|ssd_host_budget|ssd_read_ring)$"
+              ./build-linux-vulkan/bin/inferssd-server --version
+            ) > "$out" 2>&1
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              cat "$out"
+              msg=$(tail -n 30 "$out" | tr '\n' ' ' | tail -c 8000)
+              echo "::error title=FreeBSD smoke failed::$msg"
+              exit 1
+            fi
+            cat "$out"
