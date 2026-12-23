@@ -41,8 +41,10 @@
 #include <pthread.h>
 #include <pthread_np.h>
 #include <sched.h>
+#include <sys/types.h>
 #include <sys/cpuset.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/umtx.h>
 #include <time.h>
 #include <unistd.h>
@@ -231,8 +233,8 @@ bool process_cpus(cpu_list & cpus, std::string * why) {
     cpus.clear();
     cpuset_t allowed;
     CPU_ZERO(&allowed);
-    if (pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed) != 0) {
-        const int error = errno;
+    const int error = pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed);
+    if (error != 0) {
         set_why(why, std::string("pthread_getaffinity_np: ") + std::strerror(error));
         return false;
     }
@@ -274,7 +276,13 @@ bool cpus_busy_ns(const cpu_list & cpus, uint64_t & busy_ns, uint64_t & tick_ns,
         set_why(why, "kern.cp_times changed while reading");
         return false;
     }
-    const long hz = sysconf(_SC_CLK_TCK);
+    struct clockinfo clk {};
+    size_t clk_size = sizeof(clk);
+    if (sysctlbyname("kern.clockrate", &clk, &clk_size, nullptr, 0) != 0 || clk_size != sizeof(clk)) {
+        set_why(why, "kern.clockrate is not readable");
+        return false;
+    }
+    const int hz = clk.stathz > 0 ? clk.stathz : clk.hz;
     if (hz <= 0) {
         set_why(why, "no clock tick rate");
         return false;
@@ -291,7 +299,7 @@ bool cpus_busy_ns(const cpu_list & cpus, uint64_t & busy_ns, uint64_t & tick_ns,
         const long * row = &times[size_t(cpu) * states];
         ticks += uint64_t(row[0]) + uint64_t(row[1]) + uint64_t(row[2]) + uint64_t(row[3]);
     }
-    tick_ns = uint64_t(1000000000 / hz);
+    tick_ns = 1000000000ull / uint64_t(hz);
     busy_ns = ticks * tick_ns;
     return true;
 }

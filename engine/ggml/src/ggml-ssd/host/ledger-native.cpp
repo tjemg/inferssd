@@ -17,8 +17,9 @@
 #include <mach/vm_page_size.h>
 #include <sys/sysctl.h>
 #elif defined(__FreeBSD__)
-#include <sys/sysctl.h>
+#include <cstring>
 #include <sys/types.h>
+#include <sys/sysctl.h>
 #include <sys/user.h>
 #include <unistd.h>
 #else
@@ -346,7 +347,9 @@ bool sysctl_u64(const char * name, uint64_t & value) {
     size_t size = sizeof(raw);
     if (sysctlbyname(name, &raw, &size, nullptr, 0) != 0) { return false; }
     if (size == sizeof(uint32_t)) {
-        value = uint32_t(raw);
+        uint32_t v32 = 0;
+        std::memcpy(&v32, &raw, sizeof(v32));
+        value = v32;
         return true;
     }
     if (size == sizeof(uint64_t)) {
@@ -362,7 +365,7 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
     struct kinfo_proc info {};
     size_t size = sizeof(info);
-    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) { return false; }
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size < sizeof(info) || info.ki_rssize < 0) { return false; }
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) { return false; }
     bytes = uint64_t(info.ki_rssize) * uint64_t(page);
@@ -370,17 +373,18 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
 }
 
 bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
-    uint64_t free_pages = 0, inactive = 0, cache = 0, laundry = 0, page_size = 0;
+    uint64_t free_pages = 0, free_target = 0, inactive = 0, page_size = 0;
     if (!sysctl_u64("vm.stats.vm.v_free_count", free_pages) ||
+            !sysctl_u64("vm.stats.vm.v_free_target", free_target) ||
             !sysctl_u64("vm.stats.vm.v_inactive_count", inactive) ||
-            !sysctl_u64("vm.stats.vm.v_cache_count", cache) ||
-            !sysctl_u64("vm.stats.vm.v_laundry_count", laundry) ||
             !sysctl_u64("vm.stats.vm.v_page_size", page_size) || !page_size) {
         return false;
     }
-    const uint64_t reclaimable = inactive + cache + laundry;
-    if (reclaimable_file) { *reclaimable_file = reclaimable * page_size; }
-    bytes = (free_pages + reclaimable) * page_size;
+    // Keep v_free_target back (below it the pagedaemon scans), and exclude
+    // v_laundry_count (dirty pages awaiting writeback/swap).
+    const uint64_t free_above_target = free_pages > free_target ? free_pages - free_target : 0;
+    if (reclaimable_file) { *reclaimable_file = inactive * page_size; }
+    bytes = (free_above_target + inactive) * page_size;
     return true;
 }
 

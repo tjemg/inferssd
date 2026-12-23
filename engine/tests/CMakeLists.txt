@@ -510,8 +510,8 @@ if (UNIX)
     inferssd_ci_test(test-ssd-host-prefault ssd_host_prefault)
 endif()
 
-# The arbiter over the native budget sources (macOS, Windows) on this machine.
-if (APPLE OR WIN32)
+# The arbiter over the native budget sources (macOS, Windows, FreeBSD) on this machine.
+if (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     add_executable(test-ssd-host-budget ssd/test-ssd-host-budget.cpp)
     target_include_directories(test-ssd-host-budget PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-host-budget PRIVATE ggml-ssd-host)

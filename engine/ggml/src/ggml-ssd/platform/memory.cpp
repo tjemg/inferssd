@@ -140,10 +140,11 @@ bool arena_discard(void * p, size_t bytes) {
     if (!bytes) { return true; } // VirtualFree would read 0 as the whole region
 #if defined(_WIN32)
     return VirtualFree(p, bytes, MEM_DECOMMIT) != 0;
-#elif defined(__APPLE__)
-    // A fresh mapping over the unit (arena_reserve): its object goes, and its pages are free at once. Reusable pages
-    // (MADV_FREE_REUSABLE) would leave phys_footprint but stay resident, and the kernel compresses other memory
-    // before it takes them.
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    // A fresh mapping over the unit drops its backing pages immediately and
+    // zero-fills on next touch. On macOS, MADV_FREE_REUSABLE leaves pages
+    // resident while other memory compresses; on FreeBSD, MADV_DONTNEED only
+    // lowers page priority without freeing or zeroing anonymous pages.
     return mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
         MAP_FAILED;
 #elif defined(__linux__)

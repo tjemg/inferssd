@@ -25,6 +25,11 @@
 #elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#elif defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/cpuset.h>
+#include <pthread.h>
+#include <pthread_np.h>
 #endif
 
 using namespace ssd::platform;
@@ -75,6 +80,13 @@ static std::vector<unsigned long long> placement() {
     std::vector<unsigned long long> out;
 #if defined(__linux__)
     cpu_set_t set;
+    require(pthread_getaffinity_np(pthread_self(), sizeof(set), &set) == 0, "pthread_getaffinity_np");
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) { out.push_back(cpu); }
+    }
+#elif defined(__FreeBSD__)
+    cpuset_t set;
+    CPU_ZERO(&set);
     require(pthread_getaffinity_np(pthread_self(), sizeof(set), &set) == 0, "pthread_getaffinity_np");
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (CPU_ISSET(cpu, &set)) { out.push_back(cpu); }

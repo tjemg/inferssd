@@ -50,10 +50,15 @@ static uint64_t charged(const unsigned char * slot, size_t bytes) {
     return info.phys_footprint;
 #else
     const size_t page = page_size();
-    std::vector<unsigned char> resident((bytes + page - 1) / page);
-    require(mincore(const_cast<unsigned char *>(slot), bytes, resident.data()) == 0, "mincore");
+#if defined(__FreeBSD__)
+    std::vector<char> pages((bytes + page - 1) / page);
+    require(mincore(slot, bytes, pages.data()) == 0, "mincore");
+#else
+    std::vector<unsigned char> pages((bytes + page - 1) / page);
+    require(mincore(const_cast<unsigned char *>(slot), bytes, pages.data()) == 0, "mincore");
+#endif
     uint64_t total = 0;
-    for (unsigned char r : resident) { total += (r & 1) ? page : 0; }
+    for (auto r : pages) { total += (r & 1) ? page : 0; }
     return total;
 #endif
 }
@@ -65,6 +70,9 @@ static uint64_t resident(const unsigned char * p, size_t bytes) {
 #if defined(__APPLE__)
     std::vector<char> pages((bytes + page - 1) / page);
     require(mincore(reinterpret_cast<caddr_t>(const_cast<unsigned char *>(p)), bytes, pages.data()) == 0, "mincore");
+#elif defined(__FreeBSD__)
+    std::vector<char> pages((bytes + page - 1) / page);
+    require(mincore(p, bytes, pages.data()) == 0, "mincore");
 #else
     std::vector<unsigned char> pages((bytes + page - 1) / page);
     require(mincore(const_cast<unsigned char *>(p), bytes, pages.data()) == 0, "mincore");
