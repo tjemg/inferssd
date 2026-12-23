@@ -15,7 +15,7 @@ struct host_type;
 struct allocation { host_type * owner; void * data; size_t size; };
 static bool resident(const allocation & a) {
     const size_t page = size_t(sysconf(_SC_PAGESIZE));
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__FreeBSD__)
     std::vector<char> bits((a.size + page - 1)/page);
 #else
     std::vector<unsigned char> bits((a.size + page - 1)/page);
