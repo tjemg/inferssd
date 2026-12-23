@@ -69,12 +69,13 @@ jobs:
                 --source-dir "$PWD" \
                 --output "$PWD/build-linux-vulkan/ci-tests-manifest.json"
               export LD_LIBRARY_PATH="$PWD/build-linux-vulkan/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              # Tests may use up to four CPU threads; run one at a time on the four-vCPU VM.
               if ! python3 scripts/ci/run-ci-manifest.py run \
                 --manifest "$PWD/build-linux-vulkan/ci-tests-manifest.json" \
                 --build-dir "$PWD/build-linux-vulkan" \
                 --source-dir "$PWD" \
                 --shard 1 --shards 1 \
-                --jobs "$(sysctl -n hw.ncpu)" > freebsd-tests.log 2>&1; then
+                --jobs 1 > freebsd-tests.log 2>&1; then
                 cat freebsd-tests.log
                 exit 1
               fi
