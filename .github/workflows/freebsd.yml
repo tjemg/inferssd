@@ -1,7 +1,7 @@
 name: FreeBSD smoke
 
 # FreeBSD is not a GitHub-hosted runner: vmactions/freebsd-vm boots a QEMU image on Ubuntu and
-# runs the smoke build and platform/budget tests inside it.
+# runs the same ci-labelled native test suite as Linux (plus the CPU probe smoke) inside it.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -30,7 +30,7 @@ jobs:
   smoke:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -45,7 +45,7 @@ jobs:
           prepare: |
             set -eu
             out=/tmp/freebsd-prepare.log
-            if ! pkg install -y cmake ninja git vulkan-headers vulkan-loader glslang shaderc spirv-headers > "$out" 2>&1; then
+            if ! pkg install -y cmake ninja git python3 vulkan-headers vulkan-loader glslang shaderc spirv-headers > "$out" 2>&1; then
               cat "$out"
               msg=$(tail -n 30 "$out" | tr '\n' ' ' | tail -c 8000)
               echo "::error title=FreeBSD prepare failed::$msg"
@@ -61,14 +61,28 @@ jobs:
               freebsd-version
               uname -a
               cmake --version
-              cmake --preset linux-vulkan
+              cmake --preset linux-vulkan -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
               cmake --build build-linux-vulkan --parallel "$(sysctl -n hw.ncpu)" --target \
-                inferssd-server \
-                test-ssd-platform-threads test-ssd-platform-memory test-ssd-platform-file \
-                test-ssd-host-budget test-ssd-read-ring
-              ctest --test-dir build-linux-vulkan --output-on-failure \
-                -R "^(ssd_platform_threads|ssd_platform_memory|ssd_platform_file|ssd_host_budget|ssd_read_ring)$"
-              ./build-linux-vulkan/bin/inferssd-server --version
+                inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
+              python3 scripts/ci/run-ci-manifest.py export \
+                --build-dir "$PWD/build-linux-vulkan" \
+                --source-dir "$PWD" \
+                --output "$PWD/build-linux-vulkan/ci-tests-manifest.json"
+              export LD_LIBRARY_PATH="$PWD/build-linux-vulkan/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              if ! python3 scripts/ci/run-ci-manifest.py run \
+                --manifest "$PWD/build-linux-vulkan/ci-tests-manifest.json" \
+                --build-dir "$PWD/build-linux-vulkan" \
+                --source-dir "$PWD" \
+                --shard 1 --shards 1 \
+                --jobs "$(sysctl -n hw.ncpu)" > freebsd-tests.log 2>&1; then
+                cat freebsd-tests.log
+                exit 1
+              fi
+              cat freebsd-tests.log
+              if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' freebsd-tests.log; then exit 1; fi
+              "$PWD/build-linux-vulkan/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+                | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+              "$PWD/build-linux-vulkan/bin/inferssd-server" --version
             ) > "$out" 2>&1
             rc=$?
             set -e
